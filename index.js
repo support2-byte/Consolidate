@@ -1,5 +1,6 @@
 import app from "./src/app.js";
 import { startBatchScheduler } from "./src/services/batchRunner.js";
+import { startReportScheduler } from "./src/modules/reports/report.scheduler.js";
 import logger from "./src/services/logger.js";
 
 const PORT = process.env.PORT || 5000;
@@ -11,6 +12,7 @@ const server = app.listen(PORT, "0.0.0.0", () => {
     environment: process.env.NODE_ENV || "development",
   });
   startBatchScheduler();
+  startReportScheduler();
 });
 
 server.on("error", (err) => {

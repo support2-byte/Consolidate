@@ -11,10 +11,18 @@ import {
   resendInvoiceNotification,
   deleteInvoiceEmailQueue,
 } from "./notification.controller.js";
-import { requireAuth } from "../auth/auth.middleware.js";
+import { requireAuth, requireRole } from "../auth/auth.middleware.js";
 import { getBatchStatus, startBatch, stopBatch } from "./batch.controller.js";
+import {
+  getReportEmails,
+  getReportEmail,
+  downloadReportEmailPdf,
+  resendReportEmail,
+  deleteReportEmail,
+} from "../reports/report.queue.controller.js";
 
 const router = express.Router();
+const adminOnly = requireRole("super admin", "admin");
 
 /**
  * @swagger
@@ -124,6 +132,28 @@ router.delete(
   "/invoice-emails/:id/delete",
   requireAuth,
   deleteInvoiceEmailQueue,
+);
+
+// Report emails (admin only: they contain invoice amounts)
+router.get("/report-emails", requireAuth, adminOnly, getReportEmails);
+router.get("/report-emails/:id", requireAuth, adminOnly, getReportEmail);
+router.get(
+  "/report-emails/:id/attachments/:fileId/pdf",
+  requireAuth,
+  adminOnly,
+  downloadReportEmailPdf,
+);
+router.post(
+  "/report-emails/:id/resend",
+  requireAuth,
+  adminOnly,
+  resendReportEmail,
+);
+router.delete(
+  "/report-emails/:id/delete",
+  requireAuth,
+  adminOnly,
+  deleteReportEmail,
 );
 
 router.get("/batch/:queueKey/status", getBatchStatus);
