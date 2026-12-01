@@ -228,7 +228,7 @@ export const collectionsSpec = (
           },
           {
             cls: r.balanceAed > 0 ? "late" : "free",
-            t: `Left: ${money(r.balanceAed)}`,
+            t: `Due: ${money(r.balanceAed)}`,
           },
         ]
       : [{ t: "-" }],
