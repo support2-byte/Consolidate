@@ -31,9 +31,9 @@ const BILL_UPSERT_SQL = `
   INSERT INTO zoho_bills (
     zoho_bill_id, bill_number, vendor_id, vendor_name, reference_number,
     status, bill_date, due_date, currency_code, total, balance,
-    order_number, consignment_number, last_modified_time, exchange_rate, synced_at
+    order_number, consignment_number, last_modified_time, exchange_rate, order_mismatch, synced_at
   )
-  VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,NOW())
+  VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,NOW())
   ON CONFLICT (zoho_bill_id) DO UPDATE SET
     bill_number = EXCLUDED.bill_number,
     vendor_id = EXCLUDED.vendor_id,
@@ -49,6 +49,7 @@ const BILL_UPSERT_SQL = `
     consignment_number = EXCLUDED.consignment_number,
     last_modified_time = EXCLUDED.last_modified_time,
     exchange_rate = COALESCE(EXCLUDED.exchange_rate, zoho_bills.exchange_rate),
+    order_mismatch = EXCLUDED.order_mismatch,
     synced_at = NOW()
 `;
 
@@ -110,11 +111,16 @@ const fetchAllZohoBillList = async (
   return all;
 };
 
-const syncBillRows = async (list, token, syncedBy = null) => {
+// forms: system order form numbers (lowercased) the bills are known to belong to,
+// passed when bills were fetched by consignment. If a bill's Zoho order number
+// doesn't match, we store the system form number as order_number (so the bill
+// shows in every finance tab/page) and flag order_mismatch = true; the UI then
+// shows the consignment number instead of the form number.
+const syncBillRows = async (list, token, syncedBy = null, forms = null) => {
   if (!list.length) return 0;
 
   const existing = await pool.query(
-    "SELECT zoho_bill_id, last_modified_time, exchange_rate FROM zoho_bills WHERE zoho_bill_id = ANY($1::text[])",
+    "SELECT zoho_bill_id, last_modified_time, exchange_rate, order_number, order_mismatch FROM zoho_bills WHERE zoho_bill_id = ANY($1::text[])",
     [list.map((b) => b.bill_id)],
   );
   const known = new Map(existing.rows.map((r) => [r.zoho_bill_id, r]));
@@ -123,7 +129,11 @@ const syncBillRows = async (list, token, syncedBy = null) => {
     return (
       !k ||
       k.last_modified_time !== b.last_modified_time ||
-      k.exchange_rate == null
+      k.exchange_rate == null ||
+      // re-process old rows that were stored with a non-matching order number
+      (forms?.length &&
+        !k.order_mismatch &&
+        !forms.includes(baseOrderNumber(k.order_number)))
     );
   });
 
@@ -153,12 +163,30 @@ const syncBillRows = async (list, token, syncedBy = null) => {
         });
       }
     }
+    let orderMismatch = false;
+    const prev = known.get(b.bill_id);
+    if (forms?.length) {
+      if (!forms.includes(baseOrderNumber(orderNumber))) {
+        orderMismatch = true;
+        // single order on this consignment -> store that order's form number
+        if (forms.length === 1) orderNumber = forms[0];
+      }
+    } else if (prev?.order_mismatch) {
+      // general / per-order sync: keep the form number we assigned earlier,
+      // unless Zoho now carries a matching order number
+      if (baseOrderNumber(orderNumber) !== baseOrderNumber(prev.order_number)) {
+        orderNumber = prev.order_number;
+        orderMismatch = true;
+      }
+    }
+
     logger.info("[BILL] rate", {
       bill: b.bill_number,
       currency: b.currency_code,
       rate,
       orderNumber,
       consignmentNumber,
+      orderMismatch,
     });
 
     await pool.query(BILL_UPSERT_SQL, [
@@ -177,6 +205,7 @@ const syncBillRows = async (list, token, syncedBy = null) => {
       stripConsignmentPrefix(consignmentNumber) || null,
       b.last_modified_time || null,
       rate,
+      orderMismatch,
     ]);
   });
 
@@ -302,7 +331,11 @@ const syncBillsForConsignment = async (
     scanned,
     matched: matched.length,
   });
-  return matched.length ? syncBillRows(matched, token, syncedBy) : 0;
+  if (!matched.length) return 0;
+  const forms = (await getConsignmentFormNumbers(consignmentNumber))
+    .map(key)
+    .filter(Boolean);
+  return syncBillRows(matched, token, syncedBy, forms);
 };
 
 const CONSIGNMENT_SYNC_TTL_MS = 60_000;
@@ -1157,7 +1190,7 @@ export const getConsignmentBilling = async (req, res) => {
                 customer_name AS customer, status, currency_code AS currency,
                 total::float8 AS total, balance::float8 AS balance,
                 exchange_rate::float8 AS "exchangeRate",
-                order_number,
+                order_number, consignment_number AS "consignmentNumber",
                 to_char(invoice_date, 'YYYY-MM-DD') AS date,
                 to_char(due_date, 'YYYY-MM-DD') AS "dueDate",
                 synced_at,
@@ -1174,7 +1207,8 @@ export const getConsignmentBilling = async (req, res) => {
                 vendor_name AS vendor, status, currency_code AS currency,
                 total::float8 AS total, balance::float8 AS balance,
                 exchange_rate::float8 AS "exchangeRate",
-                order_number,
+                order_number, consignment_number AS "consignmentNumber",
+                order_mismatch AS "orderMismatch",
                 to_char(bill_date, 'YYYY-MM-DD') AS date,
                 to_char(due_date, 'YYYY-MM-DD') AS "dueDate",
                 synced_at,
@@ -1279,6 +1313,7 @@ export const getOrderBilling = async (req, res) => {
                 vendor_name AS vendor, status, currency_code AS currency,
                 total::float8 AS total, balance::float8 AS balance, exchange_rate::float8 AS "exchangeRate",
                 order_number, consignment_number AS "consignmentNumber",
+                order_mismatch AS "orderMismatch",
                 to_char(bill_date, 'YYYY-MM-DD') AS date,
                 to_char(due_date, 'YYYY-MM-DD') AS "dueDate",
                 synced_at,

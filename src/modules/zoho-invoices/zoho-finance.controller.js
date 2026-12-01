@@ -63,6 +63,7 @@ SELECT zoho_bill_id AS id, bill_number AS number,
        total::float8 AS total, balance::float8 AS balance,
        exchange_rate::float8 AS "exchangeRate",
        consignment_number AS "consignmentNumber",
+       order_mismatch AS "orderMismatch",
        regexp_replace(lower(btrim(order_number)), '[a-z]+$', '') AS k,
        to_char(bill_date, 'YYYY-MM-DD') AS date,
        to_char(due_date, 'YYYY-MM-DD') AS "dueDate"
