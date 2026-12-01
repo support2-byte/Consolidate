@@ -4,6 +4,10 @@ import {
   generateRfdReport,
   generateCollectionsReport,
 } from "./report.service.js";
+import {
+  syncInvoicesForOrder,
+  mapWithLimit,
+} from "../zoho-invoices/zoho-invoice.controller.js";
 import { renderReportHtml } from "../../services/reportTemplate.js";
 import { renderReportPdf } from "../../services/reportPdf.js";
 import { rfdSpec, collectionsSpec } from "../../services/reportSpecs.js";
@@ -26,6 +30,135 @@ export const REPORTS = {
 const opts = () => ({
   warehouseLabel: process.env.RFD_REPORT_WAREHOUSE_LABEL || "Dubai warehouse",
 });
+
+/**
+ * Brings the stored Zoho invoices up to date before a report is built, but
+ * only for the orders the reports will list, using the same per-order Zoho
+ * lookup as the Finance page (custom field "Order Number": the form number,
+ * including part letters such as 1234A / 1234B). The whole Zoho invoice list is
+ * never downloaded.
+ *
+ * To keep API usage low an order is only checked when it can still change:
+ *   - it has no stored invoice yet, or
+ *   - one of its stored invoices is a draft or has a balance due.
+ * Fully paid orders are skipped. An order checked in the last
+ * REPORT_SYNC_TTL_MIN minutes (default 30) is not checked again.
+ * A time budget stops the sync early; the report then uses what is stored.
+ */
+// how far back released orders are still checked for a balance due (days)
+const DUE_LOOKBACK_DAYS = Math.max(
+  1,
+  Number(process.env.REPORT_DUE_LOOKBACK_DAYS) || 365,
+);
+const FORM_TTL_MS =
+  Math.max(1, Number(process.env.REPORT_SYNC_TTL_MIN) || 30) * 60_000;
+const formSyncedAt = new Map();
+let syncRun = null;
+
+const SYNC_FORMS_SQL = `
+  WITH listed AS (
+    SELECT DISTINCT o.id AS order_id, btrim(o.rgl_booking_number) AS form
+      FROM order_items oi
+      JOIN orders o ON o.id = oi.order_id
+     WHERE btrim(COALESCE(o.rgl_booking_number, '')) <> ''
+       AND COALESCE(oi.remaining_qty, oi.total_number, 0) > 0
+       AND (
+         COALESCE(NULLIF(oi.status, ''), oi.consignment_status, '') = 'Ready for Delivery'
+         OR EXISTS (
+           SELECT 1
+             FROM container_assignment_history h
+             JOIN consignments c ON c.id = h.consignment_id
+            WHERE h.detail_id = oi.id AND h.action_type = 'ASSIGN'
+              AND c.status = 'Ready for Delivery'
+         )
+       )
+    UNION
+    SELECT DISTINCT o.id, btrim(o.rgl_booking_number)
+      FROM order_collections oc
+      JOIN orders o ON o.id = oc.order_id
+     WHERE btrim(COALESCE(o.rgl_booking_number, '')) <> ''
+       AND (oc.created_at AT TIME ZONE 'Asia/Dubai')::date
+           >= (NOW() AT TIME ZONE 'Asia/Dubai')::date - $1::int
+  ),
+  keyed AS (
+    SELECT DISTINCT regexp_replace(lower(form), '[a-z]+$', '') AS k,
+           regexp_replace(form, '[A-Za-z]+$', '') AS form
+      FROM listed
+  )
+  SELECT k.form,
+         EXISTS (
+           SELECT 1 FROM zoho_invoices z
+            WHERE regexp_replace(lower(btrim(z.order_number)), '[a-z]+$', '') = k.k
+              AND COALESCE(z.status, '') <> 'void'
+         ) AS has_invoice,
+         EXISTS (
+           SELECT 1 FROM zoho_invoices z
+            WHERE regexp_replace(lower(btrim(z.order_number)), '[a-z]+$', '') = k.k
+              AND COALESCE(z.status, '') <> 'void'
+              AND (z.status = 'draft' OR COALESCE(z.balance, 0) > 0)
+         ) AS open_invoice
+    FROM keyed k
+   WHERE k.k <> ''`;
+
+export const syncInvoicesBeforeReport = async ({ budgetMs = 60_000 } = {}) => {
+  // concurrent callers (e.g. the Dubai e-mail) share one run
+  if (syncRun) return syncRun;
+  syncRun = (async () => {
+    const t0 = Date.now();
+    const stats = { checked: 0, updated: 0, skipped: 0, failed: 0, left: 0 };
+    try {
+      const { rows } = await pool.query(SYNC_FORMS_SQL, [DUE_LOOKBACK_DAYS]);
+      // orders that may still change first: open balance, then no invoice yet
+      const todo = rows
+        .filter((r) => !r.has_invoice || r.open_invoice)
+        .filter(
+          (r) => Date.now() - (formSyncedAt.get(r.form) || 0) > FORM_TTL_MS,
+        )
+        .sort((a, b) => Number(b.open_invoice) - Number(a.open_invoice));
+      stats.skipped = rows.length - todo.length;
+
+      let stop = false;
+      await mapWithLimit(todo, 2, async (r) => {
+        if (stop || Date.now() - t0 > budgetMs) {
+          stop = true;
+          stats.left += 1;
+          return;
+        }
+        try {
+          stats.updated += await syncInvoicesForOrder(r.form);
+          stats.checked += 1;
+          formSyncedAt.set(r.form, Date.now());
+        } catch (err) {
+          stats.failed += 1;
+          if (err.response?.status === 429) {
+            stop = true; // Zoho rate limit: stop asking
+            stats.rateLimited = true;
+          }
+          logger.error("[REPORT-SYNC] order sync failed", {
+            form: r.form,
+            err: err.response?.data || err.message,
+          });
+        }
+      });
+      const ok = stats.failed === 0 && stats.left === 0;
+      logger.info(
+        ok
+          ? "[REPORT-SYNC] invoices synced"
+          : "[REPORT-SYNC] invoices partly synced, rest from stored data",
+        { ...stats, orders: rows.length, ms: Date.now() - t0 },
+      );
+      return { ok, ...stats };
+    } catch (err) {
+      logger.error("[REPORT-SYNC] failed, using stored invoices", {
+        err: err.message,
+      });
+      return { ok: false, error: err.message };
+    } finally {
+      syncRun = null;
+    }
+  })();
+  return syncRun;
+};
 
 export const buildSpec = async (key, genOpts = {}) => {
   const r = REPORTS[key];
@@ -88,6 +221,7 @@ export const enqueueReportEmail = async ({
   message,
   queuedBy = null,
 }) => {
+  const sync = await syncInvoicesBeforeReport({ budgetMs: 60_000 });
   const { built, pdfs, body, reportDay } = await buildReportEmail(
     keys,
     message,
@@ -131,7 +265,7 @@ export const enqueueReportEmail = async ({
       );
     }
     await client.query("COMMIT");
-    return { id, reportDay };
+    return { id, reportDay, invoiceSync: sync.ok ? "ok" : "failed" };
   } catch (err) {
     await client.query("ROLLBACK").catch(() => {});
     throw err;
@@ -224,6 +358,7 @@ export const runDailyReportEmail = async () => {
   const lower = to.map((e) => e.toLowerCase());
   const cc = getReportCc().filter((e) => !lower.includes(e));
 
+  await syncInvoicesBeforeReport({ budgetMs: 240_000 });
   const { built, pdfs, body, reportDay } = await buildReportEmail(
     Object.keys(REPORTS),
     "Please find attached the daily management reports.",

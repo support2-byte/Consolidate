@@ -170,7 +170,7 @@ export const collectionsSpec = (
 ) => ({
   kind: "collections",
   title: "Daily Warehouse Delivery & Collection Report",
-  subtitle: `Cargo released today · ${String(fmtDay(report.reportDate)).replace(/ /g, "-")} · 00:00–${new Date(report.generatedAt).toLocaleTimeString("en-GB", { hour: "2-digit", minute: "2-digit", hour12: false, timeZone: "Asia/Dubai" })} UAE time`,
+  subtitle: `Cargo released today · ${String(fmtDay(report.reportDate)).replace(/ /g, "-")} · 00:00–${new Date(report.generatedAt).toLocaleTimeString("en-GB", { hour: "2-digit", minute: "2-digit", hour12: false, timeZone: "Asia/Dubai" })} UAE time${report.tiles.carried ? ` · plus ${report.tiles.carried} earlier ${report.tiles.carried === 1 ? "order" : "orders"} with payment still due` : ""}`,
   generatedAt: report.generatedAt,
   warehouseLabel,
   tiles: [
@@ -211,15 +211,21 @@ export const collectionsSpec = (
     party(r, "Shipper", "Consignee"),
     [{ t: int(r.pkgs) }],
     [{ t: int(Math.round(r.kgs)) }],
-    rfdCell(r),
+    rfdCell(r, true),
     storageCell(r),
-    [
-      { bold: true, t: r.releaseTime },
-      { cls: "small", t: r.method },
-      r.scope === "Partial"
-        ? { cls: "late", t: "Partial" }
-        : { cls: "free", t: "Full" },
-    ],
+    r.carried
+      ? [
+          { bold: true, t: fmtDay(r.releaseDate) },
+          { cls: "small", t: `${r.releaseTime} · ${r.method}` },
+          { cls: "red", t: "Carried over · Due" },
+        ]
+      : [
+          { bold: true, t: r.releaseTime },
+          { cls: "small", t: r.method },
+          r.scope === "Partial"
+            ? { cls: "late", t: "Partial" }
+            : { cls: "free", t: "Full" },
+        ],
     r.hasInvoice
       ? [
           {
@@ -258,7 +264,7 @@ export const collectionsSpec = (
     grandLabel: "Total AED",
     grandValue: money(report.totals.totalAed),
   },
-  footnote: `Amounts reflect payments received today against the listed releases only; earlier payments are excluded. Quantities reflect cargo actually released today. First ${report.freeDays} calendar days free; RFD date is day 0. Storage days stop at release.${missingRateNote(report)}`,
+  footnote: `Collected amounts are the payments received to date on the listed orders. Orders released on earlier days that still have a balance due stay in this report (marked "Carried over") until they are paid. Quantities reflect cargo actually released on the release date shown. First ${report.freeDays} calendar days free; RFD date is day 0. Storage days stop at release.${missingRateNote(report)}`,
   emptyText: "No cargo was released or collected today.",
   subject: `Daily Warehouse Delivery & Collection Report - ${fmtStamp(report.generatedAt).split(" · ")[0]} (${plural(report.tiles.orders, "order", "orders")}, AED ${money(report.tiles.collectedAed)})`,
   fileName: `Delivery-Collection-${report.reportDate}.pdf`,

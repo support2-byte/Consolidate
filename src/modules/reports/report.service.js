@@ -117,6 +117,7 @@ const INVOICE_SQL = `
          COALESCE(balance, 0)::float8 AS balance,
          exchange_rate::float8        AS rate,
          payment_mode,
+         status,
          COALESCE(
            CASE
              WHEN last_payment_date IS NOT NULL
@@ -165,6 +166,7 @@ const loadInvoices = async (orders, today) => {
       balance: i.balance,
       rate: i.rate,
       mode: i.payment_mode,
+      status: i.status,
       paidToday: i.paid_today === true,
     });
   }
@@ -417,6 +419,20 @@ export const generateRfdReport = async (
  * Warehouse delivery & collection report
  * ------------------------------------------------------------------ */
 
+// Orders released on an earlier day that still owe money stay in the daily
+// collection report until they are paid. How far back to look (days).
+const DUE_LOOKBACK_DAYS = Math.max(
+  1,
+  Number(process.env.REPORT_DUE_LOOKBACK_DAYS) || 365,
+);
+
+const hasDue = (invoices) =>
+  invoices.some(
+    (i) =>
+      !["void", "draft"].includes(String(i.status || "").toLowerCase()) &&
+      Number(i.balance) > 0,
+  );
+
 export const generateCollectionsReport = async (
   now = new Date(),
   { dubaiOnly = false } = {},
@@ -424,10 +440,13 @@ export const generateCollectionsReport = async (
   const t0 = Date.now();
   const today = dayKey(now);
 
-  const { rows: colRows } = await pool.query(
-    `SELECT oc.id AS collection_id, oc.order_id, o.rgl_booking_number AS form_no,
+  const COL_COLS = `oc.id AS collection_id, oc.order_id, o.rgl_booking_number AS form_no,
             o.booking_ref, o.created_at AS order_created, s.sender_name,
-            r.receiver_name, oc.collection_method, oc.collection_scope, oc.created_at
+            r.receiver_name, oc.collection_method, oc.collection_scope, oc.created_at`;
+
+  // released today
+  const { rows: colRows } = await pool.query(
+    `SELECT ${COL_COLS}
        FROM order_collections oc
        JOIN orders o    ON o.id = oc.order_id
        JOIN receivers r ON r.id = oc.receiver_id
@@ -436,7 +455,26 @@ export const generateCollectionsReport = async (
     [today, REPORT_TZ],
   );
 
-  let collections = colRows.map((c) => ({
+  // released on earlier days: the latest release of each order (candidates)
+  const { rows: pastRows } = await pool.query(
+    `SELECT DISTINCT ON (oc.order_id) ${COL_COLS}
+       FROM order_collections oc
+       JOIN orders o    ON o.id = oc.order_id
+       JOIN receivers r ON r.id = oc.receiver_id
+       LEFT JOIN senders s ON s.order_id = o.id
+      WHERE (oc.created_at AT TIME ZONE $2)::date < $1::date
+        AND (oc.created_at AT TIME ZONE $2)::date >= $1::date - $3::int
+        AND oc.order_id <> ALL($4::int[])
+      ORDER BY oc.order_id, oc.created_at DESC`,
+    [
+      today,
+      REPORT_TZ,
+      DUE_LOOKBACK_DAYS,
+      colRows.map((c) => Number(c.order_id)),
+    ],
+  );
+
+  const toCollection = (c, carried) => ({
     collectionId: Number(c.collection_id),
     orderId: Number(c.order_id),
     formNo: c.form_no,
@@ -447,17 +485,43 @@ export const generateCollectionsReport = async (
     method: c.collection_method,
     scope: c.collection_scope,
     createdAt: c.created_at,
-  }));
+    carried,
+  });
 
-  if (!collections.length) {
-    return buildCollectionsReport({
-      collections,
+  const todays = colRows.map((c) => toCollection(c, false));
+  const candidates = pastRows.map((c) => toCollection(c, true));
+
+  const emptyReport = () =>
+    buildCollectionsReport({
+      collections: [],
       items: [],
       assigns: [],
       invoices: [],
       now,
     });
+  if (!todays.length && !candidates.length) return emptyReport();
+
+  // invoices for every candidate, then keep only the ones still owing money
+  const inv = await loadInvoices([...todays, ...candidates], today);
+  const invForms = new Map();
+  for (const i of inv.invoices) {
+    if (!invForms.has(i.formKey)) invForms.set(i.formKey, []);
+    invForms.get(i.formKey).push(i);
   }
+  const todayForms = new Set(todays.map((c) => formKeyOf(c.formNo)));
+  const carriedForms = new Set();
+  const carried = candidates
+    .sort((a, b) => new Date(b.createdAt) - new Date(a.createdAt))
+    .filter((c) => {
+      const fk = formKeyOf(c.formNo);
+      if (!fk || todayForms.has(fk) || carriedForms.has(fk)) return false;
+      if (!hasDue(invForms.get(fk) || [])) return false;
+      carriedForms.add(fk);
+      return true;
+    });
+
+  let collections = [...todays, ...carried];
+  if (!collections.length) return emptyReport();
 
   const { rows: itemRows } = await pool.query(
     `SELECT oci.collection_id, oi.id AS item_id, oci.qty_delivered AS qty,
@@ -480,10 +544,7 @@ export const generateCollectionsReport = async (
     rfdTime: r.rfd_time,
   }));
 
-  let [assigns, inv] = await Promise.all([
-    loadAssigns([...new Set(items.map((i) => i.itemId))]),
-    loadInvoices(collections, today),
-  ]);
+  let assigns = await loadAssigns([...new Set(items.map((i) => i.itemId))]);
 
   if (dubaiOnly) {
     const dubai = await loadDubaiConsignments();
@@ -496,15 +557,7 @@ export const generateCollectionsReport = async (
     items = items.filter((i) => ok.has(i.itemId));
     const keep = new Set(items.map((i) => i.collectionId));
     collections = collections.filter((c) => keep.has(c.collectionId));
-    if (!collections.length) {
-      return buildCollectionsReport({
-        collections: [],
-        items: [],
-        assigns: [],
-        invoices: [],
-        now,
-      });
-    }
+    if (!collections.length) return emptyReport();
   }
 
   const report = buildCollectionsReport({
@@ -516,6 +569,8 @@ export const generateCollectionsReport = async (
   });
 
   logger.info("[COLLECTIONS-REPORT] generated", {
+    releasedToday: todays.length,
+    carriedOverDue: carried.length,
     invoicesFetched: inv.fetched,
     invoicesMatched: inv.invoices.length,
     invoicesUnmatched: inv.unmatched.slice(0, 5),
