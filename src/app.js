@@ -27,11 +27,9 @@ import dropOffRoutes from "./modules/drop-offs/drop-off.route.js";
 import addressRoutes from "./modules/address/address.route.js";
 import zohoInvoiceRoutes from "./modules/zoho-invoices/zoho-invoice.routes.js";
 import etaMonitorRoutes from "./modules/etaMonitoring/etaMonitor.routes.js";
+import rfdReportRoutes from "./modules/reports/report.routes.js";
 
 import { validateRequestParams } from "./middleware/securityValidator.js";
-
-import { getCustomersPanel } from "./modules/customers/customer.controller.js";
-import webhook from "./modules/customers/webhook.js";
 
 import {
   globalErrorHandler,
@@ -183,8 +181,6 @@ app.use("/api/containers", containerRoutes);
 app.use("/api/orders", orderRoutes);
 app.use("/api/consignments", consignmentRoutes);
 app.use("/api/options", optionsRoutes);
-app.use("/api/zohoCustomer", webhook);
-app.use("/api/customerPanals", getCustomersPanel);
 app.use("/api/monitoring", monitorRoutes);
 app.use("/api/internal", internalRoutes);
 app.use("/api/notifications", notificationRoutes);
@@ -197,6 +193,7 @@ app.use("/api/drop-off", dropOffRoutes);
 app.use("/api/address", addressRoutes);
 app.use("/api/zoho-invoice", zohoInvoiceRoutes);
 app.use("/api/eta-monitor", etaMonitorRoutes);
+app.use("/api/reports", rfdReportRoutes);
 
 // ==========================================
 // MOBILE APP ROUTES
