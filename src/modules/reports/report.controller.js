@@ -113,6 +113,7 @@ export const queueReports = async (req, res) => {
       id: made.id,
       reports: keys,
       recipients: { to: rec.to, cc: rec.cc, bcc: rec.bcc },
+      invoiceSync: made.invoiceSync,
     });
   } catch (err) {
     logger.error("[REPORT] queue failed", { err: err.message });

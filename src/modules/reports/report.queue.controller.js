@@ -2,7 +2,10 @@ import pool from "../../db/pool.js";
 import logger from "../../services/logger.js";
 import { sendQueuedReportEmail } from "./report.queue.service.js";
 
-const LABELS = { rfd: "Warehouse Outstanding", collections: "Delivery & Collection" };
+const LABELS = {
+  rfd: "Warehouse Outstanding",
+  collections: "Delivery & Collection",
+};
 
 // GET /api/notifications/report-emails
 export const getReportEmails = async (req, res) => {

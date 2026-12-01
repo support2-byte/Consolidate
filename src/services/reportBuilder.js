@@ -337,8 +337,12 @@ export const buildCollectionsReport = ({
     itemsByCol.get(it.collectionId).push(it);
   }
 
+  // today's releases first (oldest first), then orders carried over from
+  // earlier days that still owe money (oldest first)
   const sorted = [...collections].sort(
-    (a, b) => new Date(a.createdAt) - new Date(b.createdAt),
+    (a, b) =>
+      Number(!!a.carried) - Number(!!b.carried) ||
+      new Date(a.createdAt) - new Date(b.createdAt),
   );
 
   const invByForm = new Map();
@@ -426,6 +430,8 @@ export const buildCollectionsReport = ({
       rfdDate: rfd,
       days,
       billableDays: billable,
+      carried: !!c.carried,
+      releaseDate: ymd(c.createdAt),
       releaseTime: timeOf(c.createdAt),
       method: c.method || "-",
       scope: /partial/i.test(c.scope || "") ? "Partial" : "Full",
@@ -465,6 +471,7 @@ export const buildCollectionsReport = ({
       packages: rows.reduce((s, r) => s + r.pkgs, 0),
       weightKg: round2(rows.reduce((s, r) => s + r.kgs, 0)),
       partial: rows.filter((r) => r.scope === "Partial").length,
+      carried: rows.filter((r) => r.carried).length,
       collectedAed: round2(rows.reduce((s, r) => s + r.amountAed, 0)),
       balanceAed: round2(rows.reduce((s, r) => s + r.balanceAed, 0)),
     },
