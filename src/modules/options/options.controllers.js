@@ -131,10 +131,13 @@ export async function setThirdPartyStatus(req, res) {
   }
 }
 
+const PLACE_COLUMNS =
+  "id, name, port, is_loading, is_destination, country, latitude, longitude, status";
+
 export async function getPlaces(req, res) {
   try {
     const result = await pool.query(
-      "SELECT id, name, port, is_loading, is_destination, country, latitude, longitude FROM places ORDER BY id",
+      `SELECT ${PLACE_COLUMNS} FROM places ORDER BY id`,
     );
     if (result.rowCount === 0) {
       return res.status(404).json({
@@ -161,6 +164,7 @@ export async function createPlace(req, res) {
       country,
       latitude,
       longitude,
+      status,
     } = req.body;
     if (!name || !country) {
       return res
@@ -168,7 +172,9 @@ export async function createPlace(req, res) {
         .json({ success: false, message: "Name and country are required" });
     }
     const result = await pool.query(
-      "INSERT INTO places (name, port, is_loading, is_destination, country, latitude, longitude) VALUES ($1, $2, $3, $4, $5, $6, $7) RETURNING id, name, port, is_loading, is_destination, country, latitude, longitude",
+      `INSERT INTO places (name, port, is_loading, is_destination, country, latitude, longitude, status)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+       RETURNING ${PLACE_COLUMNS}`,
       [
         name,
         port?.trim() || null,
@@ -177,6 +183,7 @@ export async function createPlace(req, res) {
         country,
         latitude,
         longitude,
+        typeof status === "boolean" ? status : true,
       ],
     );
     if (result.rowCount === 0) {
@@ -205,6 +212,7 @@ export async function updatePlace(req, res) {
       country,
       latitude,
       longitude,
+      status,
     } = req.body;
     if (!name || !country) {
       return res
@@ -212,7 +220,12 @@ export async function updatePlace(req, res) {
         .json({ success: false, message: "Name and country are required" });
     }
     const result = await pool.query(
-      "UPDATE places SET name = $1, port = $2, is_loading = $3, is_destination = $4, country = $5, latitude = $6, longitude = $7 WHERE id = $8 RETURNING id, name, port, is_loading, is_destination, country, latitude, longitude",
+      `UPDATE places
+       SET name = $1, port = $2, is_loading = $3, is_destination = $4,
+           country = $5, latitude = $6, longitude = $7,
+           status = COALESCE($8, status)
+       WHERE id = $9
+       RETURNING ${PLACE_COLUMNS}`,
       [
         name,
         port?.trim() || null,
@@ -221,6 +234,7 @@ export async function updatePlace(req, res) {
         country,
         latitude,
         longitude,
+        typeof status === "boolean" ? status : null,
         id,
       ],
     );
@@ -1236,18 +1250,33 @@ export const getDashboardData = async (req, res) => {
       sendersCount,
       receiversCount,
     ] = await Promise.all([
+      // Recent orders:
+      //  - order_status = least advanced item status (same rule as OrdersList chip)
+      //  - item_name    = distinct "category - subcategory" of the order's items
       client.query(`
         SELECT
           o.id,
           o.rgl_booking_number,
-          (SELECT r.status FROM receivers r WHERE r.order_id = o.id ORDER BY r.id DESC LIMIT 1) as order_status,
-          (SELECT r.receiver_name FROM receivers r WHERE r.order_id = o.id ORDER BY r.id DESC LIMIT 1) as receiver_name,
-          (SELECT r.eta FROM receivers r WHERE r.order_id = o.id ORDER BY r.id DESC LIMIT 1) as eta,
-          (SELECT oi.item_ref 
-          FROM order_items oi 
-          WHERE oi.order_id = o.id 
-          ORDER BY oi.id DESC 
-          LIMIT 1) as item_ref
+          (
+            SELECT oi.status
+            FROM order_items oi
+            JOIN receivers r ON r.id = oi.receiver_id
+            LEFT JOIN statuses st
+              ON st.order_status = oi.status AND st.status = true
+            WHERE r.order_id = o.id
+            ORDER BY COALESCE(st.sorting_number, -1) ASC, r.id DESC, oi.id DESC
+            LIMIT 1
+          ) AS order_status,
+          (SELECT r.receiver_name FROM receivers r WHERE r.order_id = o.id ORDER BY r.id DESC LIMIT 1) AS receiver_name,
+          (SELECT r.eta FROM receivers r WHERE r.order_id = o.id ORDER BY r.id DESC LIMIT 1) AS eta,
+          (
+            SELECT string_agg(
+              DISTINCT CONCAT_WS(' - ', NULLIF(oi.category, ''), NULLIF(oi.subcategory, '')),
+              ', '
+            )
+            FROM order_items oi
+            WHERE oi.order_id = o.id
+          ) AS item_name
         FROM orders o
         ORDER BY o.id DESC
         LIMIT 10
@@ -1274,11 +1303,26 @@ export const getDashboardData = async (req, res) => {
         `SELECT * FROM statuses WHERE status = true ORDER BY sorting_number ASC`,
       ),
 
+      // Each order is counted ONCE, under its least advanced item status.
+      // Same rule as the OrdersList Status column and status filter.
       client.query(`
-        SELECT oi.status, COUNT(DISTINCT oi.order_id) as count 
-        FROM order_items oi 
-        WHERE oi.status IS NOT NULL 
-        GROUP BY oi.status
+        WITH least_item AS (
+          SELECT DISTINCT ON (r.order_id)
+            r.order_id,
+            oi.status
+          FROM order_items oi
+          JOIN receivers r ON r.id = oi.receiver_id
+          LEFT JOIN statuses st
+            ON st.order_status = oi.status AND st.status = true
+          ORDER BY r.order_id,
+                   COALESCE(st.sorting_number, -1) ASC,
+                   r.id DESC,
+                   oi.id DESC
+        )
+        SELECT status, COUNT(*) AS count
+        FROM least_item
+        WHERE status IS NOT NULL
+        GROUP BY status
       `),
 
       client.query(`SELECT COUNT(*) as total FROM customers`),

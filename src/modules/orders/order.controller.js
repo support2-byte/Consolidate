@@ -1263,23 +1263,20 @@ export async function updateOrder(req, res) {
   }
 }
 
-export const getOrders = async (req, res) => {
-  const client = await pool.connect();
+// Shared by the orders list and the export, so an export always matches
+// exactly what the table shows for the same filters.
+const isTrue = (v) => v === true || v === "true";
 
-  try {
-    const page = Math.max(1, Number(req.query.page) || 1);
-    const limit = Math.min(100, Math.max(1, Number(req.query.limit) || 10));
-    const offset = (page - 1) * limit;
+function buildOrdersWhere(filters = {}) {
+  const { search, status, partial, noTracking } = filters;
 
-    const { search, status, partial, noTracking } = req.query;
+  const params = [];
+  const where = [];
 
-    const params = [];
-    const where = [];
+  if (typeof search === "string" && search.trim()) {
+    params.push(`%${search.trim()}%`);
 
-    if (search) {
-      params.push(`%${search.trim()}%`);
-
-      where.push(`
+    where.push(`
         (
           o.booking_ref ILIKE $${params.length}
           OR o.tracking_id ILIKE $${params.length}
@@ -1293,23 +1290,27 @@ export const getOrders = async (req, res) => {
           )
         )
       `);
-    }
+  }
 
-    if (status) {
-      params.push(status);
+  if (typeof status === "string" && status.trim()) {
+    params.push(status.trim());
 
-      where.push(`
-        EXISTS (
-          SELECT 1
-          FROM receivers r
+    where.push(`
+        (
+          SELECT oi.status
+          FROM order_items oi
+          JOIN receivers r ON r.id = oi.receiver_id
+          LEFT JOIN statuses st
+            ON st.order_status = oi.status AND st.status = true
           WHERE r.order_id = o.id
-          AND r.status = $${params.length}
-        )
+          ORDER BY COALESCE(st.sorting_number, -1) ASC, r.id DESC, oi.id DESC
+          LIMIT 1
+        ) = $${params.length}
       `);
-    }
+  }
 
-    if (partial === "true") {
-      where.push(`
+  if (isTrue(partial)) {
+    where.push(`
         EXISTS (
           SELECT 1
           FROM receivers rp
@@ -1319,13 +1320,25 @@ export const getOrders = async (req, res) => {
              AND COALESCE(SUM(oip.delivered_qty), 0) < COALESCE(SUM(oip.total_number), 0)
         )
       `);
-    }
+  }
 
-    if (noTracking === "true") {
-      where.push(`(o.tracking_id IS NULL OR TRIM(o.tracking_id) = '')`);
-    }
+  if (isTrue(noTracking)) {
+    where.push(`(o.tracking_id IS NULL OR TRIM(o.tracking_id) = '')`);
+  }
 
-    const whereClause = where.length > 0 ? `WHERE ${where.join(" AND ")}` : "";
+  const whereClause = where.length > 0 ? `WHERE ${where.join(" AND ")}` : "";
+  return { params, whereClause };
+}
+
+export const getOrders = async (req, res) => {
+  const client = await pool.connect();
+
+  try {
+    const page = Math.max(1, Number(req.query.page) || 1);
+    const limit = Math.min(100, Math.max(1, Number(req.query.limit) || 10));
+    const offset = (page - 1) * limit;
+
+    const { params, whereClause } = buildOrdersWhere(req.query);
 
     const query = `
       SELECT
@@ -1337,6 +1350,7 @@ export const getOrders = async (req, res) => {
         o.place_of_loading,
         o.place_of_delivery,
         o.created_at,
+        o.qty_delivered AS order_qty_delivered,
 
         s.sender_name,
 
@@ -1400,6 +1414,17 @@ export const getOrders = async (req, res) => {
                                   AND t.item_ref = oi.item_ref
                                   AND (t.container_id = cm.cid OR t.container_id IS NULL)
                                   AND t.eta IS NOT NULL
+                                ORDER BY (t.container_id IS NOT NULL) DESC,
+                                         t.created_time DESC, t.id DESC
+                                LIMIT 1
+                              ),
+                              'item_status',
+                              (
+                                SELECT t.status
+                                FROM order_tracking t
+                                WHERE t.order_id = o.id
+                                  AND t.item_ref = oi.item_ref
+                                  AND (t.container_id = cm.cid OR t.container_id IS NULL)
                                 ORDER BY (t.container_id IS NOT NULL) DESC,
                                          t.created_time DESC, t.id DESC
                                 LIMIT 1
@@ -1606,6 +1631,118 @@ export const getOrders = async (req, res) => {
     client.release();
   }
 };
+
+const EXPORT_MAX_IDS_PER_REQUEST = 100;
+const EXPORT_CONCURRENCY = 4;
+
+async function invokeHandler(handler, req) {
+  let status = 200;
+  let body = null;
+  const res = {
+    status(code) {
+      status = code;
+      return res;
+    },
+    json(b) {
+      body = b;
+      return res;
+    },
+    send(b) {
+      body = b;
+      return res;
+    },
+  };
+  try {
+    await handler(req, res);
+  } catch (err) {
+    status = 500;
+    body = { error: err.message };
+  }
+  return { ok: status < 400 && body != null, status, body };
+}
+
+const parseExportIds = (raw) =>
+  [...new Set((Array.isArray(raw) ? raw : []).map((v) => Number(v)))].filter(
+    (n) => Number.isInteger(n) && n > 0,
+  );
+
+export async function getExportOrderIds(req, res) {
+  try {
+    const { params, whereClause } = buildOrdersWhere(req.body?.filters || {});
+    const { rows } = await pool.query(
+      `
+      SELECT DISTINCT o.id, o.created_at
+      FROM orders o
+      LEFT JOIN senders s ON s.order_id = o.id
+      ${whereClause}
+      ORDER BY o.created_at ASC, o.id ASC
+      `,
+      params,
+    );
+    return res.json({ success: true, ids: rows.map((r) => r.id) });
+  } catch (err) {
+    console.error("Error in getExportOrderIds:", err);
+    return res
+      .status(500)
+      .json({ success: false, message: "Failed to resolve orders to export" });
+  }
+}
+
+export async function getExportOrdersData(req, res) {
+  try {
+    const ids = parseExportIds(req.body?.ids);
+    if (ids.length === 0) {
+      return res
+        .status(400)
+        .json({ success: false, message: "ids must be a non-empty array" });
+    }
+    if (ids.length > EXPORT_MAX_IDS_PER_REQUEST) {
+      return res.status(400).json({
+        success: false,
+        message: `Too many ids (max ${EXPORT_MAX_IDS_PER_REQUEST} per request)`,
+      });
+    }
+
+    const results = new Array(ids.length);
+    let cursor = 0;
+
+    const worker = async () => {
+      while (true) {
+        const i = cursor++;
+        if (i >= ids.length) return;
+        const id = ids[i];
+        const detail = await invokeHandler(getOrderById, {
+          params: { id: String(id) },
+          query: {},
+          body: {},
+          user: req.user,
+        });
+        const pdf = await invokeHandler(getPdfData, {
+          params: { orderId: String(id) },
+          query: {},
+          body: {},
+          user: req.user,
+        });
+        results[i] = {
+          id,
+          detail: detail.ok ? detail.body : null,
+          pdf: pdf.ok ? pdf.body : null,
+        };
+      }
+    };
+
+    await Promise.all(
+      Array.from({ length: Math.min(EXPORT_CONCURRENCY, ids.length) }, worker),
+    );
+
+    return res.json({ success: true, data: results });
+  } catch (err) {
+    console.error("Error in getExportOrdersData:", err);
+    return res
+      .status(500)
+      .json({ success: false, message: "Failed to load orders for export" });
+  }
+}
 
 export async function getOrdersConsignments(req, res) {
   if (!req.user) {
@@ -2279,6 +2416,7 @@ export async function getOrderById(req, res) {
               'createdAt',            oc.created_at,
               'createdBy',            COALESCE(to_jsonb(oc)->>'created_by', to_jsonb(oc)->>'created_by_email'),
               'createdByName',        cb.name,
+              'remarks',              oc.remarks,
               'status',                COALESCE(oc.status, false),
               'items', COALESCE(items.items, '[]'::json),
               'gatepass', COALESCE(gp.gatepass, '[]'::json),
@@ -6198,8 +6336,8 @@ export async function createOrderCollections(req, res) {
         `INSERT INTO order_collections (
           order_id, receiver_id, collection_method, collection_scope,
           client_receiver_id, client_receiver_mobile, plate_no, delivery_date,
-          status, created_by
-        ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)
+          status, created_by, remarks
+        ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)
         RETURNING *`,
         [
           orderId,
@@ -6212,6 +6350,9 @@ export async function createOrderCollections(req, res) {
           c.deliveryDate ? normalizeDate(c.deliveryDate) : null,
           !!c.status,
           req.user?.email ?? null,
+          String(c.remarks || "")
+            .trim()
+            .slice(0, 500) || null,
         ],
       );
 
@@ -6740,8 +6881,8 @@ export async function getPublicOrderTracking(req, res) {
         o.booking_ref,
         o.rgl_booking_number,
         o.created_at,
-        COALESCE(NULLIF(TRIM(pol.port), ''), pol.name) AS place_of_loading_name,
-        COALESCE(NULLIF(TRIM(pod.port), ''), pod.name) AS place_of_delivery_name,
+        COALESCE(NULLIF(TRIM(pol.port), ''), pol.name) AS pol_name,
+        COALESCE(NULLIF(TRIM(pod.port), ''), pod.name) AS pod_name,
         t.transport_type,
         (SELECT COALESCE(jsonb_agg(r_full ORDER BY r_full.id), '[]'::jsonb)
          FROM (
@@ -7122,6 +7263,10 @@ export async function markOrderCollected(req, res) {
     await client.query("BEGIN");
 
     const { orderId } = req.params;
+    const remarks =
+      String(req.body?.remarks || "")
+        .trim()
+        .slice(0, 500) || null;
     const wanted = Array.isArray(req.body?.receiverIds)
       ? req.body.receiverIds.map(Number).filter(Boolean)
       : [];
@@ -7185,10 +7330,10 @@ export async function markOrderCollected(req, res) {
         client,
         `INSERT INTO order_collections (
            order_id, receiver_id, collection_method, collection_scope,
-           delivery_date, status, created_by
-         ) VALUES ($1,$2,'Marked as Collected','Full',CURRENT_DATE,true,$3)
+           delivery_date, status, created_by, remarks
+         ) VALUES ($1,$2,'Marked as Collected','Full',CURRENT_DATE,true,$3,$4)
          RETURNING id`,
-        [orderId, rid, req.user?.email ?? null],
+        [orderId, rid, req.user?.email ?? null, remarks],
       );
       const collectionId = headerRes.rows[0].id;
 

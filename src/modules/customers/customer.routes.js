@@ -16,6 +16,8 @@ import {
   getAppCustomerStatusMap,
   toggleAppCustomerAccess,
   bulkImportCustomersFromDocs,
+  getLastCustomerSync,
+  syncCustomer,
 } from "./customer.controller.js";
 import upload from "../../middleware/upload.js";
 import { requireAuth } from "../auth/auth.middleware.js";
@@ -62,6 +64,8 @@ router.post("/", requireAuth, createCustomer);
 router.get("/customerpanel", requireAuth, getCustomersPanel);
 
 router.get("/status-map", requireAuth, getAppCustomerStatusMap);
+
+router.get("/last-sync", requireAuth, getLastCustomerSync);
 
 /**
  * @swagger
@@ -385,6 +389,8 @@ router.get(
 );
 
 router.post("/toggle-access", requireAuth, toggleAppCustomerAccess);
+
+router.post("/:zoho_id/sync", requireAuth, syncCustomer);
 
 router.post("/import-from-doc", requireAuth, bulkImportCustomersFromDocs);
 

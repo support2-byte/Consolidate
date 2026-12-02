@@ -20,6 +20,7 @@ import {
   getModules,
   getActions,
   getRoles,
+  createRole,
   getRolePermissions,
   updateRolePermissions,
   getUserPermissions,
@@ -311,6 +312,41 @@ router.put(
  *               items: { type: string }
  */
 router.get("/roles", requireAuth, getRoles);
+
+/**
+ * @swagger
+ * /auth/roles:
+ *   post:
+ *     summary: Create a new role
+ *     tags: [RBAC]
+ *     security:
+ *       - cookieAuth: []
+ *     requestBody:
+ *       required: true
+ *       content:
+ *         application/json:
+ *           schema:
+ *             type: object
+ *             required: [name]
+ *             properties:
+ *               name: { type: string }
+ *               description: { type: string }
+ *     responses:
+ *       201:
+ *         description: Role created
+ *       400:
+ *         description: Invalid role name
+ *       403:
+ *         description: Missing permissions.edit permission
+ *       409:
+ *         description: Role already exists
+ */
+router.post(
+  "/roles",
+  requireAuth,
+  requirePermission("permissions.edit"),
+  createRole,
+);
 
 /**
  * @swagger

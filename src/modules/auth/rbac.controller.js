@@ -98,6 +98,75 @@ export async function getRoles(req, res) {
   }
 }
 
+export async function createRole(req, res) {
+  try {
+    const name = String(req.body?.name ?? "")
+      .trim()
+      .toLowerCase()
+      .replace(/\s+/g, " ");
+    const description = String(req.body?.description ?? "").trim() || null;
+
+    if (
+      name.length < 2 ||
+      name.length > 50 ||
+      !/^[a-z][a-z0-9 _-]*$/.test(name)
+    ) {
+      return res.status(400).json({
+        success: false,
+        error: "VALIDATION_ERROR",
+        message:
+          "Role name must be 2-50 characters, start with a letter and contain only letters, numbers, spaces, - or _",
+      });
+    }
+
+    const existing = await pool.query(
+      "SELECT id FROM roles WHERE LOWER(name) = $1",
+      [name],
+    );
+    if (existing.rows.length > 0) {
+      return res.status(409).json({
+        success: false,
+        error: "ROLE_EXISTS",
+        message: "A role with this name already exists",
+      });
+    }
+
+    const result = await pool.query(
+      `INSERT INTO roles (name, description)
+       VALUES ($1, $2)
+       RETURNING id, name, description, created_at, updated_at`,
+      [name, description],
+    );
+
+    logger.info("Role created", {
+      actorId: req.user?.id,
+      roleId: result.rows[0].id,
+      roleName: name,
+    });
+
+    return res.status(201).json({
+      success: true,
+      data: result.rows[0],
+    });
+  } catch (err) {
+    if (err.code === "23505") {
+      return res.status(409).json({
+        success: false,
+        error: "ROLE_EXISTS",
+        message: "A role with this name already exists",
+      });
+    }
+    logger.error("Failed to create role", {
+      actorId: req.user?.id,
+      error: err,
+    });
+    return res.status(500).json({
+      success: false,
+      error: "INTERNAL_ERROR",
+    });
+  }
+}
+
 export async function getRolePermissions(req, res) {
   try {
     const { roleName } = req.params;
