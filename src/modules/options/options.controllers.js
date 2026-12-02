@@ -131,10 +131,13 @@ export async function setThirdPartyStatus(req, res) {
   }
 }
 
+const PLACE_COLUMNS =
+  "id, name, port, is_loading, is_destination, country, latitude, longitude, status";
+
 export async function getPlaces(req, res) {
   try {
     const result = await pool.query(
-      "SELECT id, name, port, is_loading, is_destination, country, latitude, longitude FROM places ORDER BY id",
+      `SELECT ${PLACE_COLUMNS} FROM places ORDER BY id`,
     );
     if (result.rowCount === 0) {
       return res.status(404).json({
@@ -161,6 +164,7 @@ export async function createPlace(req, res) {
       country,
       latitude,
       longitude,
+      status,
     } = req.body;
     if (!name || !country) {
       return res
@@ -168,7 +172,9 @@ export async function createPlace(req, res) {
         .json({ success: false, message: "Name and country are required" });
     }
     const result = await pool.query(
-      "INSERT INTO places (name, port, is_loading, is_destination, country, latitude, longitude) VALUES ($1, $2, $3, $4, $5, $6, $7) RETURNING id, name, port, is_loading, is_destination, country, latitude, longitude",
+      `INSERT INTO places (name, port, is_loading, is_destination, country, latitude, longitude, status)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+       RETURNING ${PLACE_COLUMNS}`,
       [
         name,
         port?.trim() || null,
@@ -177,6 +183,7 @@ export async function createPlace(req, res) {
         country,
         latitude,
         longitude,
+        typeof status === "boolean" ? status : true,
       ],
     );
     if (result.rowCount === 0) {
@@ -205,6 +212,7 @@ export async function updatePlace(req, res) {
       country,
       latitude,
       longitude,
+      status,
     } = req.body;
     if (!name || !country) {
       return res
@@ -212,7 +220,12 @@ export async function updatePlace(req, res) {
         .json({ success: false, message: "Name and country are required" });
     }
     const result = await pool.query(
-      "UPDATE places SET name = $1, port = $2, is_loading = $3, is_destination = $4, country = $5, latitude = $6, longitude = $7 WHERE id = $8 RETURNING id, name, port, is_loading, is_destination, country, latitude, longitude",
+      `UPDATE places
+       SET name = $1, port = $2, is_loading = $3, is_destination = $4,
+           country = $5, latitude = $6, longitude = $7,
+           status = COALESCE($8, status)
+       WHERE id = $9
+       RETURNING ${PLACE_COLUMNS}`,
       [
         name,
         port?.trim() || null,
@@ -221,6 +234,7 @@ export async function updatePlace(req, res) {
         country,
         latitude,
         longitude,
+        typeof status === "boolean" ? status : null,
         id,
       ],
     );
