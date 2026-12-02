@@ -33,6 +33,8 @@ import {
   getPublicOrderTracking,
   syncOrderTrackingIds,
   markOrderCollected,
+  getExportOrderIds,
+  getExportOrdersData,
 } from "./order.controller.js";
 import {
   sendShipmentEmail,
@@ -57,6 +59,9 @@ const router = express.Router();
 router.get("/consignmentsOrders", requireAuth, getOrdersConsignments);
 
 router.get("/trackingHistory", requireAuth, getOrderTracking);
+
+router.post("/export-ids", requireAuth, getExportOrderIds);
+router.post("/export-data", requireAuth, getExportOrdersData);
 
 /**
  * @swagger

@@ -9,9 +9,146 @@ import logger from "../../services/logger.js";
 
 const ORG_ID = process.env.ZOHO_BOOKS_ORG_ID;
 
+async function logCustomerSync(
+  req,
+  { mode, zohoId = null, status, message = null, fetched = 0 },
+) {
+  try {
+    await pool.query(
+      `INSERT INTO customer_sync_log (mode, zoho_id, status, message, fetched, synced_by)
+       VALUES ($1, $2, $3, $4, $5, $6)`,
+      [mode, zohoId, status, message, fetched, req.user?.email ?? null],
+    );
+  } catch (err) {
+    logger.warn("Failed to log customer sync", { message: err.message });
+  }
+}
+
+export async function getLastCustomerSync(req, res) {
+  try {
+    const { rows } = await pool.query(
+      `SELECT l.mode, l.status, l.message, l.fetched, l.synced_at,
+              COALESCE(u.name, l.synced_by) AS synced_by
+       FROM customer_sync_log l
+       LEFT JOIN users u ON LOWER(u.email) = LOWER(l.synced_by)
+       WHERE l.mode IN ('recent', 'full') AND l.status = 'success'
+       ORDER BY l.synced_at DESC
+       LIMIT 1`,
+    );
+    res.json(rows[0] || null);
+  } catch (err) {
+    res.status(500).json({ error: "Failed to fetch last sync" });
+  }
+}
+
+export async function syncCustomer(req, res) {
+  const { zoho_id } = req.params;
+
+  if (zoho_id.startsWith("LOCAL-")) {
+    return res
+      .status(400)
+      .json({ error: "Local customers are not linked to Zoho" });
+  }
+
+  try {
+    const token = await getZohoAccessToken();
+    const zohoRes = await axios.get(
+      `https://www.zohoapis.com/books/v3/contacts/${zoho_id}`,
+      {
+        headers: {
+          Authorization: `Zoho-oauthtoken ${token}`,
+          "Content-Type": "application/json",
+        },
+        params: { organization_id: process.env.ZOHO_BOOKS_ORG_ID },
+      },
+    );
+    const z = zohoRes.data.contact;
+
+    const zohoEmail =
+      z.email ||
+      z.contact_persons?.find((cp) => cp.is_primary_contact)?.email ||
+      null;
+    const zohoAddress =
+      z.billing_address && !isEmptyAddress(z.billing_address)
+        ? JSON.stringify(z.billing_address)
+        : null;
+
+    const { rows } = await pool.query(
+      `UPDATE customers SET
+         contact_name  = COALESCE($2, contact_name),
+         email         = COALESCE($3, email),
+         phone_number  = COALESCE($4, phone_number),
+         address       = COALESCE($5, address),
+         zoho_notes    = COALESCE($6, zoho_notes),
+         contact_type  = COALESCE($7, contact_type),
+         status        = $8,
+         created_by    = COALESCE($9, created_by),
+         modified_by   = COALESCE($10, modified_by),
+         created_time  = COALESCE($11, created_time),
+         modified_time = COALESCE($12, modified_time)
+       WHERE zoho_id = $1
+       RETURNING *`,
+      [
+        zoho_id,
+        z.contact_name || null,
+        zohoEmail,
+        z.phone || z.mobile || null,
+        zohoAddress,
+        z.notes || null,
+        z.contact_type || null,
+        z.status === "active",
+        z.created_by_name || null,
+        z.custom_fields?.find((cf) => cf.label === "Updated By")?.value || null,
+        z.created_time ? new Date(z.created_time).toISOString() : null,
+        z.last_modified_time
+          ? new Date(z.last_modified_time).toISOString()
+          : null,
+      ],
+    );
+
+    if (!rows.length) {
+      return res.status(404).json({ error: "Customer not found" });
+    }
+
+    await logCustomerSync(req, {
+      mode: "single",
+      zohoId: zoho_id,
+      status: "success",
+      fetched: 1,
+    });
+
+    res.json(rows[0]);
+  } catch (err) {
+    logger.error("Customer sync failed", {
+      zoho_id,
+      status: err.response?.status,
+      message: err.response?.data?.message || err.message,
+    });
+    await logCustomerSync(req, {
+      mode: "single",
+      zohoId: zoho_id,
+      status: "failed",
+      message: err.response?.data?.message || err.message,
+    });
+    const status =
+      err.response?.status === 401 ? 502 : err.response?.status || 500;
+    res.status(status).json({
+      error: `Failed to sync customer: ${err.response?.data?.message || err.message}`,
+    });
+  }
+}
+
 export async function getCustomersPanel(req, res) {
   try {
-    const { limit = 6000 } = req.query;
+    const { limit = 6000, mode = "recent" } = req.query;
+    const isFull = mode === "full";
+
+    if (
+      isFull &&
+      !["admin", "super admin"].includes(req.user?.roleName?.toLowerCase())
+    ) {
+      return res.status(403).json({ error: "Only admins can run a full sync" });
+    }
 
     if (!process.env.ZOHO_BOOKS_ORG_ID) {
       throw new Error("Missing ZOHO_BOOKS_ORG_ID in environment variables");
@@ -25,6 +162,14 @@ export async function getCustomersPanel(req, res) {
     let allCustomers = [];
     let hasMore = true;
 
+    let since = null;
+    if (!isFull) {
+      const { rows: w } = await pool.query(
+        `SELECT MAX(modified_time) AS since FROM customers WHERE zoho_id NOT LIKE 'LOCAL-%'`,
+      );
+      since = w[0].since ? new Date(w[0].since) : null;
+    }
+
     while (hasMore) {
       const zohoRes = await axios.get(baseUrl, {
         headers: {
@@ -36,6 +181,7 @@ export async function getCustomersPanel(req, res) {
           contact_type: "customer",
           page,
           per_page,
+          ...(since && { sort_column: "last_modified_time", sort_order: "D" }),
         },
       });
 
@@ -45,11 +191,19 @@ export async function getCustomersPanel(req, res) {
         );
       }
 
-      const contacts = zohoRes.data.contacts || [];
+      let contacts = zohoRes.data.contacts || [];
+      let reachedOld = false;
+      if (since) {
+        const fresh = contacts.filter(
+          (c) => new Date(c.last_modified_time) > since,
+        );
+        reachedOld = fresh.length < contacts.length;
+        contacts = fresh;
+      }
       allCustomers.push(...contacts);
 
       const pageContext = zohoRes.data.page_context || {};
-      hasMore = pageContext.has_more_page || false;
+      hasMore = !reachedOld && (pageContext.has_more_page || false);
 
       logger.info("Zoho page fetched", {
         page,
@@ -59,7 +213,7 @@ export async function getCustomersPanel(req, res) {
       });
 
       page++;
-      await new Promise((r) => setTimeout(r, 800));
+      if (hasMore) await new Promise((r) => setTimeout(r, 800));
     }
 
     logger.info("Zoho fetch complete", { total: allCustomers.length });
@@ -124,11 +278,22 @@ export async function getCustomersPanel(req, res) {
       queryParams,
     );
 
+    await logCustomerSync(req, {
+      mode,
+      status: "success",
+      fetched: allCustomers.length,
+    });
+
     res.json(rows);
   } catch (err) {
     logger.error("Zoho sync failed", {
       message: err.message,
       status: err.response?.status,
+    });
+    await logCustomerSync(req, {
+      mode: req.query.mode === "full" ? "full" : "recent",
+      status: "failed",
+      message: err.response?.data?.message || err.message,
     });
 
     const status = err.response?.status || 500;

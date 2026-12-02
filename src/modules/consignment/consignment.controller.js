@@ -16,13 +16,77 @@ import {
   getStatusRank,
 } from "../../services/statusSync.js";
 import { uploadConsignmentInvoicesToZoho } from "../zoho-invoices/zoho-invoice.service.js";
+import { syncConsignmentFromZoho } from "../zoho-invoices/zoho-bill.controller.js";
 import { v2 as cloudinary } from "cloudinary";
+
+// Fire-and-forget: pull invoices + bills from Zoho when a consignment reaches
+// "In Transit" (same sync as the manual button in the Finance tab). Never
+// blocks or fails the status change.
+const syncZohoOnInTransit = (consignmentNumber, userEmail = null) => {
+  if (!consignmentNumber) return;
+  syncConsignmentFromZoho(consignmentNumber, {
+    force: true,
+    syncedBy: userEmail,
+  })
+    .then((errors) => {
+      logger.info("[In Transit] Zoho billing sync finished", {
+        consignmentNumber,
+        invoicesOk: !errors?.[0],
+        billsOk: !errors?.[1],
+      });
+    })
+    .catch((err) => {
+      logger.error("[In Transit] Zoho billing sync failed", {
+        consignmentNumber,
+        err: err.response?.data || err.message,
+      });
+    });
+};
 
 const isAdminLevel = (user) =>
   ["admin", "super admin"].includes(String(user?.roleName || "").toLowerCase());
 
-const canEditConsignmentRow = (user, row) =>
+const LOCK_FROM_STATUS = "In Transit";
+const FALLBACK_LOCKED = [
+  "In Transit",
+  "Partially Delivered",
+  "Delivered",
+  "Cancelled",
+];
+
+let rankCache = { at: 0, map: null };
+
+const getConsignmentStatusRanks = async () => {
+  if (rankCache.map && Date.now() - rankCache.at < 60 * 1000) {
+    return rankCache.map;
+  }
+  const { rows } = await pool.query(
+    `SELECT consignment_status, sorting_number
+       FROM statuses
+      WHERE status = true AND consignment_status IS NOT NULL`,
+  );
+  const map = new Map();
+  rows.forEach((r) => {
+    const key = String(r.consignment_status).trim();
+    const rank = Number(r.sorting_number);
+    if (key && !Number.isNaN(rank) && !map.has(key)) map.set(key, rank);
+  });
+  rankCache = { at: Date.now(), map };
+  return map;
+};
+
+const isEditLockedByStatus = (ranks, status) => {
+  const current = String(status ?? "").trim();
+  if (!current) return false;
+  const from = ranks.get(LOCK_FROM_STATUS);
+  const rank = ranks.get(current);
+  if (from != null && rank != null) return rank >= from;
+  return FALLBACK_LOCKED.includes(current);
+};
+
+const canEditConsignmentRow = (user, row, ranks) =>
   isAdminLevel(user) ||
+  !isEditLockedByStatus(ranks, row?.status) ||
   (row?.edit_access_to != null &&
     String(row.edit_access_to) === String(user?.id));
 
@@ -44,9 +108,14 @@ const sendStatusLocked = (res, status) => {
 
 export async function getEditAccessUsers(req, res) {
   try {
-    // ADJUST table/column names to your users table
     const { rows } = await pool.query(
-      `SELECT id, name, email FROM users WHERE id <> $1 ORDER BY name`,
+      `SELECT u.id, u.name, u.email
+         FROM users u
+         JOIN roles r ON r.id = u.role
+        WHERE u.id <> $1
+          AND u.active = true
+          AND LOWER(r.name) NOT IN ('admin', 'super admin')
+        ORDER BY u.name`,
       [req.user.id],
     );
     res.json({ data: rows });
@@ -279,26 +348,19 @@ function validateConsignmentFields({
     errors.push(`eform (invalid format, got: "${eform}")`);
   if (!isValidDate(eform_date))
     errors.push(`eform_date (got: "${eform_date}")`);
-  // if (!bank) errors.push('bank');
   if (
     consignment_value === undefined ||
     consignment_value < 0 ||
     isNaN(consignment_value)
   )
     errors.push("consignment_value (must be non-negative number)");
-  // if (!paymentType) errors.push('paymentType');
-  // if (!vessel) errors.push('vessel');
   if (!voyage || voyage.length < 3)
     errors.push(`voyage (min 3 chars, got: "${voyage}")`);
   if (eta && !isValidDate(eta)) errors.push(`eta (got: "${eta}")`);
-  // if (!shippingLine) errors.push('shippingLine');  // Optional? Adjust if needed
-  // if (seal_no && seal_no.length < 3) errors.push(`seal_no (min 3 chars, got: "${seal_no}")`);  // Optional validation
-  // if (netWeight === undefined || netWeight < 0 || isNaN(netWeight)) errors.push('netWeight (must be non-negative number)');
-  // if (gross_weight === undefined || gross_weight < 0 || isNaN(gross_weight)) errors.push('gross_weight (must be non-negative number)');
   if (!Array.isArray(containers) || containers.length < 1)
     errors.push("containers (at least one required)");
   if (!Array.isArray(orders) || orders.length < 1)
-    errors.push("orders (at least one required)"); // Adjust if optional
+    errors.push("orders (at least one required)");
   return errors;
 }
 
@@ -308,10 +370,6 @@ function validateContainers(containers) {
       const errors = [];
       if (!container.containerNo)
         errors.push(`containers[${index}].containerNo`);
-      // if (!container.size) errors.push(`containers[${index}].size`);
-      // if (container.numberOfDays !== undefined && (isNaN(container.numberOfDays) || container.numberOfDays < 0)) {
-      // errors.push(`containers[${index}].numberOfDays (must be non-negative number)`);
-      // }
       return { index, errors };
     })
     .filter((item) => item.errors.length > 0);
@@ -336,56 +394,46 @@ function validateOrders(orders) {
 }
 
 export function getStatusColor(status) {
-  if (!status) return "#E0E0E0"; // Fallback for null/undefined
+  if (!status) return "#E0E0E0";
 
   const colors = {
-    // Legacy / Initial
     Draft: "#E0E0E0",
-    "Drafts Cleared": "#E0E0E0", // Light gray - draft stage
+    "Drafts Cleared": "#E0E0E0",
     "Order Created": "#E0E0E0",
     Created: "#E0E0E0",
 
-    // Submission & Early Processing
-    Submitted: "#FFEB3B", // Yellow
-    "Submitted On Vessel": "#9C27B0", // Purple (key milestone)
-    "Customs Cleared": "#4CAF50", // Green
+    Submitted: "#FFEB3B",
+    "Submitted On Vessel": "#9C27B0",
+    "Customs Cleared": "#4CAF50",
 
-    // In Transit
     "In Transit": "#4CAF50",
-    "In Transit On Vessel": "#4CAF50", // Green
+    "In Transit On Vessel": "#4CAF50",
     "Shipment In Transit": "#4CAF50",
     "In Transit": "#4CAF50",
 
-    // Processing
-    "Under Shipment Processing": "#FF9800", // Orange
+    "Under Shipment Processing": "#FF9800",
     "Shipment Processing": "#FF9800",
     "Under Processing": "#FF9800",
 
-    // Facility & Ready
-    "Arrived at Facility": "#795548", // Brown
+    "Arrived at Facility": "#795548",
     "Arrived at Sort Facility": "#795548",
-    "Ready for Delivery": "#FFEB3B", // Yellow
+    "Ready for Delivery": "#FFEB3B",
     "Cleared for Delivery": "#FFEB3B",
 
-    // Final Destination
-    "Arrived at Destination": "#FFEB3B", // Yellow
+    "Arrived at Destination": "#FFEB3B",
 
-    // Completion
-    Delivered: "#2196F3", // Blue
+    Delivered: "#2196F3",
     "Shipment Delivered": "#2196F3",
     "Partially Delivered": "#FF9800",
 
-    // Holds & Issues
     HOLD: "#FF9800",
     "HOLD for Delivery": "#FF9800",
     "Under Repair": "#FF9800",
 
-    // Loading
     "Ready for Loading": "#FFEB3B",
     "Loaded Into Container": "#2196F3",
     Loaded: "#2196F3",
 
-    // Container-specific
     Available: "#E0E0E0",
     "Assigned to Job": "#FFEB3B",
     "Assigned to Consignment": "#FFEB3B",
@@ -394,7 +442,6 @@ export function getStatusColor(status) {
     "De-linked": "#F44336",
     Returned: "#795548",
 
-    // Terminal
     Cancelled: "#F44336",
   };
 
@@ -671,7 +718,8 @@ export async function getConsignmentById(req, res) {
       consignment.attachments = [];
     }
 
-    consignment.can_edit = canEditConsignmentRow(req.user, consignment);
+    const ranks = await getConsignmentStatusRanks();
+    consignment.can_edit = canEditConsignmentRow(req.user, consignment, ranks);
     consignment.containers = containers;
     res.json({ data: consignment });
   } catch (err) {
@@ -686,15 +734,13 @@ async function logToTracking(
   eventType = "unknown",
   logData = {},
 ) {
-  // Validate eventType (required, non-null)
   if (!eventType || typeof eventType !== "string" || eventType.trim() === "") {
     console.error(
       `Invalid eventType '${eventType}' for consignment ${consignmentId} – defaulting to 'unknown_event'`,
     );
-    eventType = "unknown_event"; // Fallback to avoid NULL violation
+    eventType = "unknown_event";
   }
 
-  // Validate against schema CHECK (expand as needed)
   const validEvents = [
     "status_advanced",
     "status_updated",
@@ -709,7 +755,6 @@ async function logToTracking(
   }
 
   try {
-    // Normalize logData
     const {
       from: oldStatus = null,
       to: newStatus = null,
@@ -723,7 +768,7 @@ async function logToTracking(
       old_status: oldStatus,
       new_status: newStatus,
       reason,
-      action: logData.action || eventType, // Legacy: Store 'action' in details if passed
+      action: logData.action || eventType,
     };
 
     const query = `
@@ -735,7 +780,7 @@ async function logToTracking(
     `;
     const result = await client.query(query, [
       consignmentId,
-      eventType.trim(), // Ensure non-null string
+      eventType.trim(),
       oldStatus,
       newStatus,
       offsetDays,
@@ -915,6 +960,7 @@ export async function getConsignments(req, res) {
         COALESCE(shipper_tp.company_name, cons.shipper) AS shipper,
         COALESCE(consignee_tp.company_name, cons.consignee) AS consignee,
         cons.eta,
+        cons.containers,
         cons.created_at,
         cons.gross_weight,
         cons.orders,
@@ -925,7 +971,9 @@ export async function getConsignments(req, res) {
         cons.edit_access_by,
         COALESCE(item_counts.total_items, 0) AS total_items,
         COALESCE(item_counts.total_orders, 0) AS total_orders,
-        COALESCE(item_counts.delivered_items, 0) AS delivered_items
+        COALESCE(item_counts.delivered_items, 0) AS delivered_items,
+        COALESCE(item_counts.order_forms, '{}') AS order_forms,
+        COALESCE(item_counts.items, '[]'::jsonb) AS items
       FROM consignments cons
       LEFT JOIN third_parties shipper_tp
         ON cons.shipper_id = shipper_tp.id
@@ -935,7 +983,17 @@ export async function getConsignments(req, res) {
         SELECT
           COUNT(DISTINCT oi.order_id) AS total_orders,
           COUNT(DISTINCT oi.id) AS total_items,
-          COUNT(DISTINCT oi.id) FILTER (WHERE oi.status = 'Shipment Delivered') AS delivered_items
+          COUNT(DISTINCT oi.id) FILTER (WHERE COALESCE(cst.status, oi.status) = 'Shipment Delivered') AS delivered_items,
+          array_agg(DISTINCT btrim(o.rgl_booking_number))
+            FILTER (WHERE btrim(COALESCE(o.rgl_booking_number, '')) <> '') AS order_forms,
+          jsonb_agg(DISTINCT jsonb_build_object(
+            'id', oi.id,
+            'formNo', btrim(o.rgl_booking_number),
+            'itemRef', oi.item_ref,
+            'category', oi.category,
+            'subcategory', oi.subcategory,
+            'status', COALESCE(cst.status, oi.status)
+          )) AS items
         FROM (
           SELECT DISTINCT ON (h.detail_id, h.cid) h.detail_id, h.action_type
           FROM container_assignment_history h
@@ -943,6 +1001,39 @@ export async function getConsignments(req, res) {
           ORDER BY h.detail_id, h.cid, h.id DESC
         ) a
         JOIN order_items oi ON oi.id = a.detail_id
+        JOIN orders o ON o.id = oi.order_id
+        -- item status within THIS consignment only (an item can be split
+        -- across containers/consignments): least advanced container slot
+        LEFT JOIN LATERAL (
+          SELECT x.status
+            FROM (
+              SELECT DISTINCT ON (s.cid) s.cid, t.status
+                FROM (
+                  SELECT DISTINCT ON (h2.cid, h2.consignment_id)
+                         h2.cid, h2.consignment_id, h2.action_type
+                    FROM container_assignment_history h2
+                   WHERE h2.detail_id = oi.id
+                   ORDER BY h2.cid, h2.consignment_id, h2.id DESC
+                ) s
+                JOIN LATERAL (
+                  SELECT t2.status
+                    FROM order_tracking t2
+                   WHERE t2.order_id = oi.order_id
+                     AND t2.item_ref = oi.item_ref
+                     AND (t2.container_id = s.cid OR t2.container_id IS NULL)
+                   ORDER BY (t2.container_id IS NOT NULL) DESC,
+                            t2.created_time DESC, t2.id DESC
+                   LIMIT 1
+                ) t ON true
+               WHERE s.action_type = 'ASSIGN'
+                 AND s.consignment_id = cons.id
+               ORDER BY s.cid
+            ) x
+            LEFT JOIN statuses st
+              ON st.order_status = x.status AND st.status = true
+           ORDER BY st.sorting_number ASC NULLS LAST
+           LIMIT 1
+        ) cst ON true
         WHERE a.action_type = 'ASSIGN'
       ) item_counts ON true
     `;
@@ -993,9 +1084,10 @@ export async function getConsignments(req, res) {
     const countResult = await pool.query(countQuery, queryParams.slice(0, -2));
     const total = parseInt(countResult.rows[0].total);
 
+    const ranks = await getConsignmentStatusRanks();
     const data = rows.map((r) => ({
       ...r,
-      can_edit: canEditConsignmentRow(req.user, r),
+      can_edit: canEditConsignmentRow(req.user, r, ranks),
     }));
     res.json({ data, total });
   } catch (err) {
@@ -1330,16 +1422,18 @@ export async function updateConsignment(req, res) {
   const { id } = req.params;
   try {
     const accessRes = await pool.query(
-      "SELECT id, edit_access_to FROM consignments WHERE id = $1",
+      "SELECT id, status, edit_access_to FROM consignments WHERE id = $1",
       [id],
     );
     if (accessRes.rowCount === 0) {
       return res.status(404).json({ error: "Consignment not found" });
     }
-    if (!canEditConsignmentRow(req.user, accessRes.rows[0])) {
-      return res
-        .status(403)
-        .json({ error: "You don't have edit access to this consignment" });
+    const ranks = await getConsignmentStatusRanks();
+    if (!canEditConsignmentRow(req.user, accessRes.rows[0], ranks)) {
+      return res.status(403).json({
+        error:
+          "This consignment is In Transit or later. Ask an admin for edit access.",
+      });
     }
 
     const data = req.body;
@@ -1492,6 +1586,7 @@ export async function updateConsignment(req, res) {
     const query = `UPDATE consignments SET ${setClause}, updated_at = CURRENT_TIMESTAMP WHERE id = $1 RETURNING *`;
 
     let updatedConsignment;
+    let movedToInTransit = false;
     let finalEta = null;
     const containerDiffSummary = { released: [], added: [] };
 
@@ -1538,6 +1633,8 @@ export async function updateConsignment(req, res) {
           target: requestedStatus,
         });
       }
+
+      movedToInTransit = statusChanged && requestedStatus === LOCK_FROM_STATUS;
 
       const statusIdx = updateFields.indexOf("status");
       if (statusIdx !== -1) {
@@ -1753,6 +1850,13 @@ export async function updateConsignment(req, res) {
       added: containerDiffSummary.added,
     });
 
+    if (movedToInTransit) {
+      syncZohoOnInTransit(
+        updatedConsignment?.consignment_number,
+        req.user?.email ?? null,
+      );
+    }
+
     res.status(200).json({
       message: "Consignment updated",
       data: {
@@ -1842,7 +1946,7 @@ export async function advanceStatus(req, res) {
     }
 
     const { rows } = await pool.query(
-      `SELECT id, status FROM consignments WHERE id = $1`,
+      `SELECT id, status, consignment_number FROM consignments WHERE id = $1`,
       [numericId],
     );
     if (!rows.length) {
@@ -1853,6 +1957,7 @@ export async function advanceStatus(req, res) {
       });
     }
     const currentStatus = rows[0].status;
+    const consignmentNumber = rows[0].consignment_number;
     if (isConsignmentStatusLocked(currentStatus)) {
       return sendStatusLocked(res, currentStatus);
     }
@@ -1910,6 +2015,10 @@ export async function advanceStatus(req, res) {
         reason: "Advanced to next status",
       });
     });
+
+    if (nextStatus === LOCK_FROM_STATUS) {
+      syncZohoOnInTransit(consignmentNumber, req.user?.email ?? null);
+    }
 
     return res.json({
       success: true,
@@ -1976,7 +2085,7 @@ export async function changeConsignmentStatus(req, res) {
     const trimmedStatus = statusRow.consignment_status;
 
     const { rows } = await pool.query(
-      `SELECT id, status FROM consignments WHERE id = $1`,
+      `SELECT id, status, consignment_number FROM consignments WHERE id = $1`,
       [numericId],
     );
     if (!rows.length) {
@@ -1987,6 +2096,7 @@ export async function changeConsignmentStatus(req, res) {
       });
     }
     const currentStatus = rows[0].status;
+    const consignmentNumber = rows[0].consignment_number;
     if (isConsignmentStatusLocked(currentStatus)) {
       return sendStatusLocked(res, currentStatus);
     }
@@ -2033,6 +2143,10 @@ export async function changeConsignmentStatus(req, res) {
       });
     });
 
+    if (trimmedStatus === LOCK_FROM_STATUS) {
+      syncZohoOnInTransit(consignmentNumber, req.user?.email ?? null);
+    }
+
     return res.json({
       success: true,
       message: `Status changed to "${trimmedStatus}"`,
@@ -2056,6 +2170,7 @@ export async function changeConsignmentStatus(req, res) {
     });
   }
 }
+
 export async function updateConsignmentEta(req, res) {
   try {
     const numericId = Number(req.params.id);
