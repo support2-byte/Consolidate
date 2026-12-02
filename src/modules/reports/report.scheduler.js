@@ -6,7 +6,7 @@ import { runDailyReportEmail } from "./report.queue.service.js";
 // correct on a UTC server and follows the UK summer/winter clock change
 // (17:00 UTC in winter, 16:00 UTC in summer).
 
-// const SCHEDULE = "* * * * *";
+// const SCHEDULE = "*/10 * * * *";
 const SCHEDULE = "0 22 * * *";
 const TIMEZONE = "Asia/Dubai";
 

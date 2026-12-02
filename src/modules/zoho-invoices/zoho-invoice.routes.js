@@ -19,6 +19,8 @@ import { getFinanceOverview } from "./zoho-finance.controller.js";
 
 const router = express.Router();
 const jobDetailsAccess = requireRole("super admin", "admin");
+// Finance tab (view + sync + bill PDFs): admins and Accounts
+const financeTabAccess = requireRole("super admin", "admin", "accounts");
 const approvalAccess = requireRole("super admin", "admin", "manager");
 
 router.get("/", requireAuth, getZohoInvoices);
@@ -26,7 +28,7 @@ router.post("/sync", requireAuth, syncZohoInvoices);
 router.get(
   "/consignment/:consignmentId/billing",
   requireAuth,
-  jobDetailsAccess,
+  financeTabAccess,
   getConsignmentBilling,
 );
 
@@ -40,19 +42,19 @@ router.get(
 router.post(
   "/consignment/:consignmentId/billing/sync",
   requireAuth,
-  jobDetailsAccess,
+  financeTabAccess,
   syncConsignmentBilling,
 );
 router.get(
   "/order/:orderId/billing",
   requireAuth,
-  jobDetailsAccess,
+  financeTabAccess,
   getOrderBilling,
 );
 router.post(
   "/order/:orderId/billing/sync",
   requireAuth,
-  jobDetailsAccess,
+  financeTabAccess,
   syncOrderBilling,
 );
 router.get(
@@ -65,7 +67,7 @@ router.post(
   requireAuth,
   refreshOrderPaymentStatus,
 );
-router.get("/bill/:id/pdf", requireAuth, jobDetailsAccess, getZohoBillPdf);
+router.get("/bill/:id/pdf", requireAuth, financeTabAccess, getZohoBillPdf);
 router.get("/:id/pdf", requireAuth, getZohoInvoicePdf);
 
 router.patch(

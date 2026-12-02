@@ -389,7 +389,7 @@ const runConsignmentSync = async (
 };
 
 const inflightSyncs = new Map();
-const syncConsignmentFromZoho = (consignmentNumber, opts) => {
+export const syncConsignmentFromZoho = (consignmentNumber, opts) => {
   const k = key(consignmentNumber);
   if (!inflightSyncs.has(k)) {
     inflightSyncs.set(
