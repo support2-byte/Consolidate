@@ -16,6 +16,7 @@ import {
   getReportRecipients,
   getReportCc,
   getReportDubaiRecipients,
+  getReportKarachiRecipients,
 } from "../../services/reportMailer.js";
 
 export const REPORTS = {
@@ -31,21 +32,6 @@ const opts = () => ({
   warehouseLabel: process.env.RFD_REPORT_WAREHOUSE_LABEL || "Dubai warehouse",
 });
 
-/**
- * Brings the stored Zoho invoices up to date before a report is built, but
- * only for the orders the reports will list, using the same per-order Zoho
- * lookup as the Finance page (custom field "Order Number": the form number,
- * including part letters such as 1234A / 1234B). The whole Zoho invoice list is
- * never downloaded.
- *
- * To keep API usage low an order is only checked when it can still change:
- *   - it has no stored invoice yet, or
- *   - one of its stored invoices is a draft or has a balance due.
- * Fully paid orders are skipped. An order checked in the last
- * REPORT_SYNC_TTL_MIN minutes (default 30) is not checked again.
- * A time budget stops the sync early; the report then uses what is stored.
- */
-// how far back released orders are still checked for a balance due (days)
 const DUE_LOOKBACK_DAYS = Math.max(
   1,
   Number(process.env.REPORT_DUE_LOOKBACK_DAYS) || 365,
@@ -101,14 +87,12 @@ const SYNC_FORMS_SQL = `
    WHERE k.k <> ''`;
 
 export const syncInvoicesBeforeReport = async ({ budgetMs = 60_000 } = {}) => {
-  // concurrent callers (e.g. the Dubai e-mail) share one run
   if (syncRun) return syncRun;
   syncRun = (async () => {
     const t0 = Date.now();
     const stats = { checked: 0, updated: 0, skipped: 0, failed: 0, left: 0 };
     try {
       const { rows } = await pool.query(SYNC_FORMS_SQL, [DUE_LOOKBACK_DAYS]);
-      // orders that may still change first: open balance, then no invoice yet
       const todo = rows
         .filter((r) => !r.has_invoice || r.open_invoice)
         .filter(
@@ -131,7 +115,7 @@ export const syncInvoicesBeforeReport = async ({ budgetMs = 60_000 } = {}) => {
         } catch (err) {
           stats.failed += 1;
           if (err.response?.status === 429) {
-            stop = true; // Zoho rate limit: stop asking
+            stop = true;
             stats.rateLimited = true;
           }
           logger.error("[REPORT-SYNC] order sync failed", {
@@ -196,7 +180,6 @@ const emailBody = (specs, message) => {
   return { html, text };
 };
 
-// builds the chosen reports now: specs, PDFs and the e-mail body
 const buildReportEmail = async (keys, message, genOpts = {}) => {
   const built = await Promise.all(keys.map((k) => buildSpec(k, genOpts)));
   const pdfs = await Promise.all(built.map((b) => renderReportPdf(b.spec)));
@@ -207,11 +190,6 @@ const buildReportEmail = async (keys, message, genOpts = {}) => {
   return { built, pdfs, body, reportDay: built[0].report.reportDate };
 };
 
-/**
- * Manual send: builds the chosen reports NOW and stores the e-mail together
- * with the finished PDFs/HTML. Sending later (even days later) sends exactly
- * this snapshot, never a fresh report.
- */
 export const enqueueReportEmail = async ({
   keys,
   to,
@@ -274,9 +252,7 @@ export const enqueueReportEmail = async ({
   }
 };
 
-/** Sends a queued e-mail from its stored snapshot. */
 export const sendQueuedReportEmail = async (id) => {
-  // claim it so a double click / second instance cannot send twice
   const { rows: claimed } = await pool.query(
     `UPDATE report_email_queue
         SET status = 'processing', claimed_at = NOW(), attempts = attempts + 1
@@ -345,11 +321,22 @@ export const sendQueuedReportEmail = async (id) => {
   }
 };
 
-/**
- * What node-cron runs: builds both reports and sends them straight away to
- * RFD_REPORT_RECIPIENTS (cc: RFD_REPORT_CC). No queue involved.
- */
+let dailyRunning = false;
+
 export const runDailyReportEmail = async () => {
+  if (dailyRunning) {
+    logger.warn("[REPORT-CRON] previous run still in progress, skipped");
+    return;
+  }
+  dailyRunning = true;
+  try {
+    await runDailyReportEmailOnce();
+  } finally {
+    dailyRunning = false;
+  }
+};
+
+const runDailyReportEmailOnce = async () => {
   const to = getReportRecipients();
   if (!to.length) {
     logger.error("[REPORT-CRON] RFD_REPORT_RECIPIENTS is not configured");
@@ -377,47 +364,94 @@ export const runDailyReportEmail = async () => {
   });
   logger.info("[REPORT-CRON] daily email sent", { reportDay, to, cc });
 
-  // extra person: only when a Dubai consignment is in either report, and
-  // only the Dubai rows. A failure here never affects the main email.
-  try {
-    const dubaiTo = getReportDubaiRecipients();
-    if (!dubaiTo.length) {
-      logger.info(
-        "[REPORT-CRON] Dubai email skipped: RFD_REPORT_DUBAI_RECIPIENTS is empty / not set",
-      );
-      return;
-    }
-    const dLower = dubaiTo.map((e) => e.toLowerCase());
-    const dCc = getReportCc().filter((e) => !dLower.includes(e));
+  await (async () => {
+    try {
+      const dubaiTo = getReportDubaiRecipients();
+      if (!dubaiTo.length) {
+        logger.info(
+          "[REPORT-CRON] Dubai email skipped: RFD_REPORT_DUBAI_RECIPIENTS is empty / not set",
+        );
+        return;
+      }
+      const dLower = dubaiTo.map((e) => e.toLowerCase());
+      const dCc = getReportCc().filter((e) => !dLower.includes(e));
 
-    logger.info("[REPORT-CRON] building Dubai email", { to: dubaiTo });
-    const d = await buildReportEmail(
-      Object.keys(REPORTS),
-      "Please find attached the daily management reports for Dubai consignments.",
-      { dubaiOnly: true },
-    );
-    const hasDubai = d.built.some((b) => (b.report.rows || []).length > 0);
-    if (!hasDubai) {
-      logger.info(
-        "[REPORT-CRON] Dubai email skipped: no Dubai rows in either report",
-        { rows: d.built.map((b) => [b.key, (b.report.rows || []).length]) },
+      logger.info("[REPORT-CRON] building Dubai email", { to: dubaiTo });
+      const d = await buildReportEmail(
+        Object.keys(REPORTS),
+        "Please find attached the daily management reports for Dubai consignments.",
+        { dubaiOnly: true },
       );
-      return;
+      const hasDubai = d.built.some((b) => (b.report.rows || []).length > 0);
+      if (!hasDubai) {
+        logger.info(
+          "[REPORT-CRON] Dubai email skipped: no Dubai rows in either report",
+          { rows: d.built.map((b) => [b.key, (b.report.rows || []).length]) },
+        );
+        return;
+      }
+      await sendReportEmail({
+        to: dubaiTo,
+        cc: dCc,
+        subject: `Daily Management Reports (Dubai) - ${d.reportDay}`,
+        html: d.body.html,
+        text: d.body.text,
+        attachments: d.built.map((b, i) => ({
+          filename: b.spec.fileName.replace(/\.pdf$/i, "-Dubai.pdf"),
+          content: d.pdfs[i],
+          contentType: "application/pdf",
+        })),
+      });
+      logger.info("[REPORT-CRON] Dubai email sent", { to: dubaiTo, cc: dCc });
+    } catch (err) {
+      logger.error("[REPORT-CRON] Dubai email failed", { err: err.message });
     }
-    await sendReportEmail({
-      to: dubaiTo,
-      cc: dCc,
-      subject: `Daily Management Reports (Dubai) - ${d.reportDay}`,
-      html: d.body.html,
-      text: d.body.text,
-      attachments: d.built.map((b, i) => ({
-        filename: b.spec.fileName.replace(/\.pdf$/i, "-Dubai.pdf"),
-        content: d.pdfs[i],
-        contentType: "application/pdf",
-      })),
-    });
-    logger.info("[REPORT-CRON] Dubai email sent", { to: dubaiTo, cc: dCc });
-  } catch (err) {
-    logger.error("[REPORT-CRON] Dubai email failed", { err: err.message });
-  }
+  })();
+
+  await (async () => {
+    try {
+      const karachiTo = getReportKarachiRecipients();
+      if (!karachiTo.length) {
+        logger.info(
+          "[REPORT-CRON] Karachi email skipped: RFD_REPORT_KARACHI_RECIPIENTS is empty / not set",
+        );
+        return;
+      }
+      const kLower = karachiTo.map((e) => e.toLowerCase());
+      const kCc = getReportCc().filter((e) => !kLower.includes(e));
+
+      logger.info("[REPORT-CRON] building Karachi email", { to: karachiTo });
+      const d = await buildReportEmail(
+        ["rfd"],
+        "Please find attached the daily outstanding report for consignments loading from Karachi.",
+        { karachiOnly: true },
+      );
+      const hasKarachi = d.built.some((b) => (b.report.rows || []).length > 0);
+      if (!hasKarachi) {
+        logger.info(
+          "[REPORT-CRON] Karachi email skipped: no Karachi rows in either report",
+          { rows: d.built.map((b) => [b.key, (b.report.rows || []).length]) },
+        );
+        return;
+      }
+      await sendReportEmail({
+        to: karachiTo,
+        cc: kCc,
+        subject: `Daily Outstanding Report (Karachi) - ${d.reportDay}`,
+        html: d.body.html,
+        text: d.body.text,
+        attachments: d.built.map((b, i) => ({
+          filename: b.spec.fileName.replace(/\.pdf$/i, "-Karachi.pdf"),
+          content: d.pdfs[i],
+          contentType: "application/pdf",
+        })),
+      });
+      logger.info("[REPORT-CRON] Karachi email sent", {
+        to: karachiTo,
+        cc: kCc,
+      });
+    } catch (err) {
+      logger.error("[REPORT-CRON] Karachi email failed", { err: err.message });
+    }
+  })();
 };

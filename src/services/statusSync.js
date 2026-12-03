@@ -303,18 +303,48 @@ export async function rollupDelivered(client, itemIds) {
   }
 }
 
+// Whether `orderStatus` should send emails for one specific order.
+// A per-order row (order_status_email_config) always wins over the global
+// statuses.send_email toggle; orders without a row fall back to the global one.
+export async function isStatusEmailEnabledForOrder(
+  db,
+  { orderId, orderStatus, globalEnabled = false },
+) {
+  const r = await db.query(
+    `SELECT send_email FROM order_status_email_config
+      WHERE order_id = $1 AND LOWER(order_status) = LOWER($2)
+      LIMIT 1`,
+    [orderId, orderStatus],
+  );
+  return r.rowCount ? r.rows[0].send_email === true : globalEnabled === true;
+}
+
+// orderStatus + globalEnabled (optional): when orderStatus is given, an item is
+// only emailed if that status is enabled for ITS order (per-order override first,
+// then the global toggle). Without orderStatus no per-order filtering happens.
 export async function queueStatusEmails(
   db,
-  { itemIds, emailType = "order_status_update" },
+  {
+    itemIds,
+    emailType = "order_status_update",
+    orderStatus = null,
+    globalEnabled = false,
+  },
 ) {
   const ids = [...new Set((itemIds || []).filter(Boolean))];
   if (!ids.length) return 0;
 
   const r = await db.query(
     `WITH items AS (
-       SELECT oi.id, oi.order_id, oi.sender_id, oi.receiver_id,
-              oi.tracking_id AS item_tracking_id
-         FROM order_items oi WHERE oi.id = ANY($1::int[])
+       SELECT oi.id, oi.order_id, oi.sender_id, oi.receiver_id
+         FROM order_items oi
+        WHERE oi.id = ANY($1::int[])
+          AND ($3::text IS NULL OR COALESCE(
+                (SELECT c.send_email
+                   FROM order_status_email_config c
+                  WHERE c.order_id = oi.order_id
+                    AND LOWER(c.order_status) = LOWER($3::text)),
+                $4::boolean))
      ),
      rc AS (
        SELECT order_id, COUNT(*)::int AS n FROM receivers
@@ -332,13 +362,13 @@ export async function queueStatusEmails(
      UNION ALL
      SELECT DISTINCT i.order_id, r.id, 'receiver', r.receiver_email, r.receiver_name,
             $2::varchar, 'pending',
-            CASE WHEN rc.n > 1 THEN COALESCE(r.tracking_id, i.item_tracking_id) ELSE o.tracking_id END
+            CASE WHEN rc.n > 1 THEN COALESCE(NULLIF(r.tracking_id, ''), o.tracking_id) ELSE o.tracking_id END
        FROM items i
        JOIN orders o    ON o.id = i.order_id
        JOIN receivers r ON r.id = i.receiver_id
        JOIN rc          ON rc.order_id = i.order_id
       WHERE COALESCE(r.receiver_email,'') <> '' AND r.email_opt_in IS NOT FALSE`,
-    [ids, emailType],
+    [ids, emailType, orderStatus, globalEnabled === true],
   );
   return r.rowCount;
 }
@@ -511,9 +541,13 @@ export async function applyItemStatus(
 
   const touched = rows.map((r) => r.id);
 
-  if (statusRow.send_email === true) {
-    await queueStatusEmails(client, { itemIds: touched });
-  }
+  // Always evaluated: an order's own email config can enable a status even
+  // when the global toggle is off (and disable one when it is on).
+  await queueStatusEmails(client, {
+    itemIds: touched,
+    orderStatus,
+    globalEnabled: statusRow.send_email === true,
+  });
 
   await syncParents(client, rows, receiverEta);
 

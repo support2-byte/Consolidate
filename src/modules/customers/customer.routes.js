@@ -18,6 +18,7 @@ import {
   bulkImportCustomersFromDocs,
   getLastCustomerSync,
   syncCustomer,
+  setCustomerStatus,
 } from "./customer.controller.js";
 import upload from "../../middleware/upload.js";
 import { requireAuth } from "../auth/auth.middleware.js";
@@ -391,6 +392,8 @@ router.get(
 router.post("/toggle-access", requireAuth, toggleAppCustomerAccess);
 
 router.post("/:zoho_id/sync", requireAuth, syncCustomer);
+
+router.patch("/:zoho_id/status", requireAuth, setCustomerStatus);
 
 router.post("/import-from-doc", requireAuth, bulkImportCustomersFromDocs);
 

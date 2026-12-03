@@ -11,6 +11,7 @@ import {
   getStatusRow,
   applyItemStatus,
   queueStatusEmails,
+  isStatusEmailEnabledForOrder,
 } from "../../services/statusSync.js";
 import { withTransaction } from "../../services/transaction.js";
 import {
@@ -251,11 +252,43 @@ export async function createOrder(req, res) {
     }
 
     const statusEmailRes = await client.query(
-      `SELECT order_status, send_email FROM statuses`,
+      `SELECT order_status, send_email, status FROM statuses`,
     );
     const sendEmailMap = {};
     statusEmailRes.rows.forEach((r) => {
       sendEmailMap[r.order_status] = r.send_email === true;
+    });
+
+    // Per-order email config chosen on the Add Order page:
+    // [{ order_status, send_email }]. Unknown/inactive statuses are ignored.
+    // It overrides the global statuses.send_email toggle for this order only,
+    // so we also apply it to sendEmailMap (used for the "order created" email).
+    let rawStatusEmailConfig = [];
+    try {
+      const parsed = JSON.parse(b.status_email_config || "[]");
+      if (Array.isArray(parsed)) rawStatusEmailConfig = parsed;
+    } catch {}
+
+    const knownStatusNames = new Map(
+      statusEmailRes.rows
+        .filter((r) => r.order_status && r.status !== false)
+        .map((r) => [r.order_status.toLowerCase(), r.order_status]),
+    );
+    const orderStatusEmailConfig = new Map();
+    for (const entry of rawStatusEmailConfig) {
+      const canonical = knownStatusNames.get(
+        String(entry?.order_status ?? "")
+          .trim()
+          .toLowerCase(),
+      );
+      if (!canonical) continue;
+      orderStatusEmailConfig.set(
+        canonical,
+        entry.send_email === true || entry.send_email === "true",
+      );
+    }
+    orderStatusEmailConfig.forEach((enabled, name) => {
+      sendEmailMap[name] = enabled;
     });
 
     const orderTrackingId = await generateTrackingId(client, usedTrackingIds);
@@ -284,6 +317,19 @@ export async function createOrder(req, res) {
 
     const { id: orderId } = ordersResult.rows[0];
     const newOrder = ordersResult.rows[0];
+
+    if (orderStatusEmailConfig.size) {
+      await client.query(
+        `INSERT INTO order_status_email_config (order_id, order_status, send_email)
+         SELECT $1, u.order_status, u.send_email
+           FROM unnest($2::text[], $3::boolean[]) AS u(order_status, send_email)`,
+        [
+          orderId,
+          [...orderStatusEmailConfig.keys()],
+          [...orderStatusEmailConfig.values()],
+        ],
+      );
+    }
 
     if (bookingFormId) {
       await client.query(
@@ -584,6 +630,11 @@ export async function createOrder(req, res) {
 
     const multiReceiver = shippingParties.length > 1;
     for (const plan of receiverEmailPlans) {
+      if (plan.wants && !plan.email) {
+        console.warn(
+          `[createOrder] Receiver ${plan.id} wants email but has no email address; skipping`,
+        );
+      }
       if (!plan.wants || !plan.email) continue;
       emailTargets.push({
         id: plan.id,
@@ -1268,7 +1319,7 @@ export async function updateOrder(req, res) {
 const isTrue = (v) => v === true || v === "true";
 
 function buildOrdersWhere(filters = {}) {
-  const { search, status, partial, noTracking } = filters;
+  const { search, status, partial, noTracking, multipleContainers } = filters;
 
   const params = [];
   const where = [];
@@ -1326,6 +1377,24 @@ function buildOrdersWhere(filters = {}) {
     where.push(`(o.tracking_id IS NULL OR TRIM(o.tracking_id) = '')`);
   }
 
+  if (isTrue(multipleContainers)) {
+    // active assignments only (latest history row per item/container/consignment)
+    where.push(`
+        EXISTS (
+          SELECT 1
+          FROM (
+            SELECT DISTINCT ON (h.detail_id, h.cid, h.consignment_id)
+                   h.cid, h.action_type
+              FROM container_assignment_history h
+             WHERE h.order_id = o.id
+             ORDER BY h.detail_id, h.cid, h.consignment_id, h.id DESC
+          ) a
+          WHERE a.action_type = 'ASSIGN'
+          HAVING COUNT(DISTINCT a.cid) > 1
+        )
+      `);
+  }
+
   const whereClause = where.length > 0 ? `WHERE ${where.join(" AND ")}` : "";
   return { params, whereClause };
 }
@@ -1351,6 +1420,7 @@ export const getOrders = async (req, res) => {
         o.place_of_delivery,
         o.created_at,
         o.qty_delivered AS order_qty_delivered,
+        COALESCE(cc.container_count, 0) AS container_count,
 
         s.sender_name,
 
@@ -1588,6 +1658,18 @@ export const getOrders = async (req, res) => {
         WHERE r.order_id = o.id
       ) order_totals ON true
 
+      LEFT JOIN LATERAL (
+        SELECT COUNT(DISTINCT a.cid)::int AS container_count
+        FROM (
+          SELECT DISTINCT ON (h.detail_id, h.cid, h.consignment_id)
+                 h.cid, h.action_type
+            FROM container_assignment_history h
+           WHERE h.order_id = o.id
+           ORDER BY h.detail_id, h.cid, h.consignment_id, h.id DESC
+        ) a
+        WHERE a.action_type = 'ASSIGN'
+      ) cc ON true
+
       ${whereClause}
 
       ORDER BY o.created_at DESC
@@ -1632,115 +1714,392 @@ export const getOrders = async (req, res) => {
   }
 };
 
-const EXPORT_MAX_IDS_PER_REQUEST = 100;
-const EXPORT_CONCURRENCY = 4;
+const EXPORT_MAX_ORDERS = 20000;
 
-async function invokeHandler(handler, req) {
-  let status = 200;
-  let body = null;
-  const res = {
-    status(code) {
-      status = code;
-      return res;
-    },
-    json(b) {
-      body = b;
-      return res;
-    },
-    send(b) {
-      body = b;
-      return res;
-    },
-  };
+const KYC_JOIN = (refCol, alias) => `
+  LEFT JOIN LATERAL (
+    SELECT kf.status, kf.name, kf.email, kf.phone, kf.address
+    FROM kyc_form kf
+    WHERE kf.customer_ref = ${refCol} AND kf.status = 'approved'
+    ORDER BY kf.created_at DESC
+    LIMIT 1
+  ) ${alias} ON TRUE`;
+
+const partyField = (kycApproved, kycVal, custVal, rawVal) =>
+  kycApproved ? kycVal || "" : custVal || rawVal || "";
+
+export async function exportOrders(req, res) {
   try {
-    await handler(req, res);
-  } catch (err) {
-    status = 500;
-    body = { error: err.message };
-  }
-  return { ok: status < 400 && body != null, status, body };
-}
+    const body = req.body || {};
 
-const parseExportIds = (raw) =>
-  [...new Set((Array.isArray(raw) ? raw : []).map((v) => Number(v)))].filter(
-    (n) => Number.isInteger(n) && n > 0,
-  );
+    let orderIds;
+    const requested = Array.isArray(body.ids)
+      ? [...new Set(body.ids.map(Number))].filter(
+          (n) => Number.isInteger(n) && n > 0,
+        )
+      : [];
 
-export async function getExportOrderIds(req, res) {
-  try {
-    const { params, whereClause } = buildOrdersWhere(req.body?.filters || {});
-    const { rows } = await pool.query(
-      `
-      SELECT DISTINCT o.id, o.created_at
-      FROM orders o
-      LEFT JOIN senders s ON s.order_id = o.id
-      ${whereClause}
-      ORDER BY o.created_at ASC, o.id ASC
-      `,
-      params,
-    );
-    return res.json({ success: true, ids: rows.map((r) => r.id) });
-  } catch (err) {
-    console.error("Error in getExportOrderIds:", err);
-    return res
-      .status(500)
-      .json({ success: false, message: "Failed to resolve orders to export" });
-  }
-}
-
-export async function getExportOrdersData(req, res) {
-  try {
-    const ids = parseExportIds(req.body?.ids);
-    if (ids.length === 0) {
-      return res
-        .status(400)
-        .json({ success: false, message: "ids must be a non-empty array" });
+    if (requested.length > 0) {
+      const { rows } = await pool.query(
+        `SELECT o.id FROM orders o
+          WHERE o.id = ANY($1::int[])
+          ORDER BY o.created_at ASC, o.id ASC`,
+        [requested],
+      );
+      orderIds = rows.map((r) => r.id);
+    } else {
+      const { params, whereClause } = buildOrdersWhere(body.filters || {});
+      const { rows } = await pool.query(
+        `SELECT DISTINCT o.id, o.created_at
+           FROM orders o
+           LEFT JOIN senders s ON s.order_id = o.id
+           ${whereClause}
+          ORDER BY o.created_at ASC, o.id ASC`,
+        params,
+      );
+      orderIds = rows.map((r) => r.id);
     }
-    if (ids.length > EXPORT_MAX_IDS_PER_REQUEST) {
+
+    if (orderIds.length === 0) {
+      return res.json({
+        success: true,
+        total: 0,
+        orders: [],
+        items: [],
+        assignments: [],
+      });
+    }
+    if (orderIds.length > EXPORT_MAX_ORDERS) {
       return res.status(400).json({
         success: false,
-        message: `Too many ids (max ${EXPORT_MAX_IDS_PER_REQUEST} per request)`,
+        message: `Too many orders to export at once (${orderIds.length}). Narrow the filters (max ${EXPORT_MAX_ORDERS}).`,
       });
     }
 
-    const results = new Array(ids.length);
-    let cursor = 0;
+    const [ordersQ, itemsQ, receiversQ, assignQ] = await Promise.all([
+      pool.query(
+        `
+        SELECT
+          o.id, o.tracking_id, o.booking_ref, o.rgl_booking_number, o.status, o.created_at,
+          o.created_by, o.place_of_loading, o.place_of_delivery, o.final_destination,
+          s.sender_name, s.sender_type, s.sender_contact, s.sender_email,
+          s.sender_address, s.sender_ref,
+          kyc.status  AS kyc_status,  kyc.name  AS kyc_name,
+          kyc.email   AS kyc_email,   kyc.phone AS kyc_phone,
+          kyc.address AS kyc_address,
+          cust.contact_name  AS cust_name,  cust.email   AS cust_email,
+          cust.phone_number  AS cust_phone, cust.address AS cust_address,
+          t.transport_type, t.truck_number, t.driver_name, t.driver_contact,
+          dro.plate_no AS dro_plate_no, dro.dropoff_name AS dro_name,
+          dro.drop_off_mobile AS dro_mobile
+        FROM orders o
+        LEFT JOIN senders s ON s.order_id = o.id
+        LEFT JOIN transport_details t ON t.order_id = o.id
+        ${KYC_JOIN("s.sender_ref", "kyc")}
+        LEFT JOIN customers cust ON cust.zoho_id = s.sender_ref
+        LEFT JOIN LATERAL (
+          SELECT d.plate_no, d.dropoff_name, d.drop_off_mobile
+          FROM drop_off_details d
+          WHERE d.order_id = o.id
+          ORDER BY d.receiver_id, d.id
+          LIMIT 1
+        ) dro ON TRUE
+        WHERE o.id = ANY($1::int[])
+        `,
+        [orderIds],
+      ),
 
-    const worker = async () => {
-      while (true) {
-        const i = cursor++;
-        if (i >= ids.length) return;
-        const id = ids[i];
-        const detail = await invokeHandler(getOrderById, {
-          params: { id: String(id) },
-          query: {},
-          body: {},
-          user: req.user,
-        });
-        const pdf = await invokeHandler(getPdfData, {
-          params: { orderId: String(id) },
-          query: {},
-          body: {},
-          user: req.user,
-        });
-        results[i] = {
-          id,
-          detail: detail.ok ? detail.body : null,
-          pdf: pdf.ok ? pdf.body : null,
-        };
-      }
-    };
+      pool.query(
+        `
+        SELECT
+          oi.id AS item_id, oi.order_id, oi.receiver_id, oi.item_ref,
+          oi.tracking_id AS item_tracking_id, r.tracking_id AS receiver_tracking_id,
+          oi.category, oi.subcategory, oi.type,
+          COALESCE(oi.total_number, 0)::int      AS total_number,
+          COALESCE(oi.weight, 0)::numeric        AS weight,
+          COALESCE(oi.total_weight, 0)::numeric  AS total_weight,
+          COALESCE(NULLIF(oi.status, ''), oi.consignment_status, '') AS status,
+          TO_CHAR(ot.eta, 'YYYY-MM-DD') AS eta,
+          TO_CHAR(ot.etd, 'YYYY-MM-DD') AS etd,
+          COALESCE(oi.shipping_line, '')         AS shipping_line,
+          COALESCE(oi.delivered_qty, 0)::int     AS delivered_qty,
+          COALESCE(oi.remaining_qty, oi.total_number, 0)::int AS remaining_qty,
+          r.receiver_name, r.receiver_contact, r.receiver_email, r.receiver_address,
+          r.status AS receiver_status,
+          TO_CHAR(r.eta, 'YYYY-MM-DD') AS receiver_eta,
+          rkyc.status AS rkyc_status, rkyc.name AS rkyc_name,
+          rkyc.email AS rkyc_email, rkyc.phone AS rkyc_phone,
+          rkyc.address AS rkyc_address,
+          rcust.contact_name AS rcust_name, rcust.email AS rcust_email,
+          rcust.phone_number AS rcust_phone, rcust.address AS rcust_address
+        FROM order_items oi
+        JOIN receivers r ON r.id = oi.receiver_id
+        ${KYC_JOIN("r.receiver_ref", "rkyc")}
+        LEFT JOIN customers rcust ON rcust.zoho_id = r.receiver_ref
+        LEFT JOIN LATERAL (
+          SELECT t.eta, t.etd
+          FROM order_tracking t
+          WHERE t.receiver_id = r.id AND t.item_ref = oi.item_ref
+          ORDER BY t.created_time DESC
+          LIMIT 1
+        ) ot ON TRUE
+        WHERE oi.order_id = ANY($1::int[])
+        ORDER BY oi.order_id, r.id, oi.id
+        `,
+        [orderIds],
+      ),
 
-    await Promise.all(
-      Array.from({ length: Math.min(EXPORT_CONCURRENCY, ids.length) }, worker),
+      pool.query(
+        `SELECT order_id, COUNT(*)::int AS cnt
+           FROM receivers
+          WHERE order_id = ANY($1::int[])
+          GROUP BY order_id`,
+        [orderIds],
+      ),
+
+      pool.query(
+        `
+        SELECT
+          a.order_id, a.detail_id, a.assigned_qty, a.assigned_weight_kg,
+          a.status, a.created_at,
+          COALESCE(cm.container_number, a.container_number, '') AS container_number,
+          c.consignment_number, v.name AS vessel, c.voyage,
+          COALESCE(NULLIF(TRIM(c.shipping_line_name), ''), sl.name,
+                   NULLIF(TRIM(c.shipping_line::text), '')) AS shipping_line_name,
+          c.seal_no, c.customs_crn, c.gross_weight
+        FROM (
+          SELECT DISTINCT ON (h.detail_id, h.cid, h.consignment_id) h.*
+          FROM container_assignment_history h
+          WHERE h.order_id = ANY($1::int[])
+          ORDER BY h.detail_id, h.cid, h.consignment_id, h.id DESC
+        ) a
+        LEFT JOIN container_master cm ON cm.cid = a.cid
+        LEFT JOIN consignments c ON c.id = a.consignment_id
+        LEFT JOIN vessels v ON v.id = c.vessel
+        LEFT JOIN shipping_lines sl
+          ON sl.id::text = COALESCE(NULLIF(TRIM(c.shipping_line_id::text), ''),
+                                    NULLIF(TRIM(c.shipping_line::text), ''))
+        WHERE a.action_type = 'ASSIGN'
+        ORDER BY a.order_id, a.detail_id, a.id
+        `,
+        [orderIds],
+      ),
+    ]);
+
+    const num = (v) => Number(v) || 0;
+
+    const orderById = new Map();
+    ordersQ.rows.forEach((r) => {
+      if (!orderById.has(r.id)) orderById.set(r.id, r);
+    });
+    const receiverCount = new Map(
+      receiversQ.rows.map((r) => [r.order_id, r.cnt]),
     );
 
-    return res.json({ success: true, data: results });
+    const assignByItem = new Map();
+    assignQ.rows.forEach((a) => {
+      if (!assignByItem.has(a.detail_id)) assignByItem.set(a.detail_id, []);
+      assignByItem.get(a.detail_id).push(a);
+    });
+
+    const itemsByOrder = new Map();
+    itemsQ.rows.forEach((it) => {
+      if (!itemsByOrder.has(it.order_id)) itemsByOrder.set(it.order_id, []);
+      itemsByOrder.get(it.order_id).push(it);
+    });
+
+    const ordersOut = [];
+    const itemsOut = [];
+    const assignmentsOut = [];
+
+    for (const orderId of orderIds) {
+      const o = orderById.get(orderId);
+      if (!o) continue;
+
+      const senderKyc = o.kyc_status === "approved";
+      const orderItems = itemsByOrder.get(orderId) || [];
+
+      const orderConsignments = new Set();
+      const receiverIds = new Set();
+      const etasWithContainers = [];
+      let totalQty = 0;
+      let totalWeight = 0;
+
+      for (const it of orderItems) {
+        receiverIds.add(it.receiver_id);
+        const itemAssign = assignByItem.get(it.item_id) || [];
+        const itemConsignments = new Set();
+
+        const rKyc = it.rkyc_status === "approved";
+        const recName = partyField(
+          rKyc,
+          it.rkyc_name,
+          it.rcust_name,
+          it.receiver_name,
+        );
+
+        itemAssign.forEach((a) => {
+          if (a.consignment_number) {
+            itemConsignments.add(a.consignment_number);
+            orderConsignments.add(a.consignment_number);
+          }
+          assignmentsOut.push({
+            "Order ID": orderId,
+            "Order Tracking ID": o.tracking_id || "",
+            "Booking Ref": o.booking_ref || "",
+            "Form No": o.rgl_booking_number || "",
+            "Receiver ID": it.receiver_id,
+            "Receiver Tracking ID": it.receiver_tracking_id || "",
+            "Receiver Name": recName,
+            "Item ID": it.item_id,
+            "Item Tracking ID": it.item_tracking_id || "",
+            "Item Ref": it.item_ref || "",
+            Category: it.category || "",
+            Subcategory: it.subcategory || "",
+            "Container No": a.container_number || "",
+            "Container Status": a.status || "",
+            "Assigned Qty": num(a.assigned_qty),
+            "Assigned Weight (kg)": num(a.assigned_weight_kg),
+            "Assigned At": a.created_at || null,
+            "Consignment No": a.consignment_number || "",
+            Vessel: a.vessel || "",
+            Voyage: a.voyage || "",
+            "Shipping Line": a.shipping_line_name || "",
+            "Seal No": a.seal_no || "",
+            "Customs CRN": a.customs_crn || "",
+            "Consignment Gross Weight": a.gross_weight ?? "",
+          });
+        });
+
+        const assignedQty = itemAssign.reduce(
+          (sum, a) => sum + num(a.assigned_qty),
+          0,
+        );
+        const qty = num(it.total_number);
+        const weight =
+          num(it.total_weight) > 0 ? num(it.total_weight) : num(it.weight);
+
+        totalQty += qty;
+        totalWeight += weight;
+        if (itemAssign.length > 0 && it.receiver_eta) {
+          etasWithContainers.push(it.receiver_eta);
+        }
+
+        itemsOut.push({
+          "Order ID": orderId,
+          "Order Tracking ID": o.tracking_id || "",
+          "Booking Ref": o.booking_ref || "",
+          "Form No": o.rgl_booking_number || "",
+          "Receiver ID": it.receiver_id,
+          "Receiver Tracking ID": it.receiver_tracking_id || "",
+          "Receiver Name": recName,
+          "Receiver Contact": partyField(
+            rKyc,
+            it.rkyc_phone,
+            it.rcust_phone,
+            it.receiver_contact,
+          ),
+          "Receiver Email": partyField(
+            rKyc,
+            it.rkyc_email,
+            it.rcust_email,
+            it.receiver_email,
+          ),
+          "Receiver Address": partyField(
+            rKyc,
+            it.rkyc_address,
+            it.rcust_address,
+            it.receiver_address,
+          ),
+          "Receiver Status": it.receiver_status || "",
+          "Item ID": it.item_id,
+          "Item Tracking ID": it.item_tracking_id || "",
+          "Item Ref": it.item_ref || "",
+          Category: it.category || "",
+          Subcategory: it.subcategory || "",
+          Type: it.type || "",
+          "Total Qty": qty,
+          "Weight (kg)": num(it.weight),
+          "Total Weight (kg)": weight,
+          "Item Status": it.status || "",
+          ETA: it.eta || "",
+          ETD: it.etd || "",
+          "Shipping Line": it.shipping_line || "",
+          "Delivered Qty": num(it.delivered_qty),
+          "Remaining Qty": num(it.remaining_qty),
+          "Unassigned Qty": Math.max(0, qty - assignedQty),
+          "Containers Count": itemAssign.length,
+          Consignments: [...itemConsignments].join(", "),
+        });
+      }
+
+      etasWithContainers.sort();
+
+      ordersOut.push({
+        "Order ID": orderId,
+        "Tracking ID": o.tracking_id || "",
+        "Booking Ref": o.booking_ref || "",
+        "Form No": o.rgl_booking_number || "",
+        Status: o.status || "",
+        "Created At": o.created_at || null,
+        "Created By": o.created_by || "",
+        "Place of Loading": o.place_of_loading ?? "",
+        "Place of Delivery": o.place_of_delivery ?? "",
+        "Final Destination": o.final_destination ?? "",
+        "Sender Name": partyField(
+          senderKyc,
+          o.kyc_name,
+          o.cust_name,
+          o.sender_name,
+        ),
+        "Sender Type": o.sender_type || "",
+        "Sender Contact": partyField(
+          senderKyc,
+          o.kyc_phone,
+          o.cust_phone,
+          o.sender_contact,
+        ),
+        "Sender Email": partyField(
+          senderKyc,
+          o.kyc_email,
+          o.cust_email,
+          o.sender_email,
+        ),
+        "Sender Address": partyField(
+          senderKyc,
+          o.kyc_address,
+          o.cust_address,
+          o.sender_address,
+        ),
+        "Sender Ref": o.sender_ref || "",
+        "Sender KYC Approved": senderKyc ? "Yes" : "No",
+        "Transport Type": o.transport_type || "",
+        "Truck No": o.truck_number || o.dro_plate_no || "",
+        "Driver Name": o.driver_name || o.dro_name || "",
+        "Driver Contact": o.driver_contact || o.dro_mobile || "",
+        ETA: etasWithContainers[0] || "",
+        "Consignment No(s)": [...orderConsignments].join(", "),
+        Receivers: receiverCount.get(orderId) || receiverIds.size,
+        "Total Items": orderItems.length,
+        "Total Qty": totalQty,
+        "Total Weight (kg)": totalWeight,
+      });
+    }
+
+    return res.json({
+      success: true,
+      total: ordersOut.length,
+      orders: ordersOut,
+      items: itemsOut,
+      assignments: assignmentsOut,
+    });
   } catch (err) {
-    console.error("Error in getExportOrdersData:", err);
-    return res
-      .status(500)
-      .json({ success: false, message: "Failed to load orders for export" });
+    console.error("Error in exportOrders:", err);
+    return res.status(500).json({
+      success: false,
+      message: "Failed to export orders",
+      details: err.message,
+    });
   }
 }
 
@@ -4083,6 +4442,42 @@ export async function removeReceiver(req, res) {
 const httpError = (status, message) =>
   Object.assign(new Error(message), { status });
 
+// An item can only be collected (partial or full) once it is Ready for Delivery,
+// or when it is already Shipment Delivered (e.g. a later partial collection).
+const DELIVERED_STATUS = "Shipment Delivered";
+const COLLECTABLE_STATUSES = ["Ready for Delivery", DELIVERED_STATUS];
+const isCollectableStatus = (status) =>
+  COLLECTABLE_STATUSES.some(
+    (s) =>
+      s.toLowerCase() ===
+      String(status ?? "")
+        .trim()
+        .toLowerCase(),
+  );
+const notCollectableMessage = (items) =>
+  `Only items that are Ready for Delivery or Shipment Delivered can be collected. Not eligible: ${items
+    .map((i) => `${i.item_ref} (${i.status || "Created"})`)
+    .join(", ")}`;
+
+// Moves the given items to "Shipment Delivered" (tracking row, item/receiver/order
+// status sync, status emails and delivered roll-up) inside the caller's transaction.
+async function markItemsShipmentDelivered(client, req, itemIds) {
+  const ids = [...new Set((itemIds || []).map(Number).filter(Boolean))];
+  if (!ids.length) return [];
+  const statusRow = await getStatusRow(client, "order", DELIVERED_STATUS);
+  if (!statusRow) {
+    throw new Error(`Status "${DELIVERED_STATUS}" is not configured`);
+  }
+  const eta = (await calculateETA(client, statusRow.order_status))?.eta ?? null;
+  return applyItemStatus(client, {
+    itemIds: ids,
+    statusRow,
+    eta,
+    createdBy: req.user?.email || req.user?.username || "system",
+    moduleId: 5,
+  });
+}
+
 async function resolveItemContainer(client, orderId, itemRef, cid) {
   const { rows } = await client.query(
     `SELECT DISTINCT x.cid FROM (
@@ -4358,7 +4753,14 @@ export async function notifySpecificItemsStatus(req, res) {
         .json({ error: `Invalid status: "${trimmedStatus}"` });
     }
 
-    const statusSendEmail = statusResult.rows[0].send_email === true;
+    const globalSendEmail = statusResult.rows[0].send_email === true;
+    const canonicalStatus = statusResult.rows[0].order_status;
+    // This order's own config (if any) wins over the global status toggle.
+    const statusSendEmail = await isStatusEmailEnabledForOrder(pool, {
+      orderId: Number(orderId),
+      orderStatus: canonicalStatus,
+      globalEnabled: globalSendEmail,
+    });
 
     if (!statusSendEmail || (!notifyClient && !notifyParties)) {
       return res.status(200).json({
@@ -4379,6 +4781,8 @@ export async function notifySpecificItemsStatus(req, res) {
 
     const queued = await queueStatusEmails(pool, {
       itemIds: itemsRes.rows.map((r) => r.id),
+      orderStatus: canonicalStatus,
+      globalEnabled: globalSendEmail,
     });
 
     return res.status(200).json({
@@ -6289,6 +6693,35 @@ export async function createOrderCollections(req, res) {
       });
     }
 
+    // Every item being collected must belong to this order and be collectable.
+    const pickedItemIds = [
+      ...new Set(
+        collections.flatMap((c) =>
+          (c.items || []).map((it) => Number(it.orderItemId)).filter(Boolean),
+        ),
+      ),
+    ];
+    if (pickedItemIds.length) {
+      const { rows: pickedRows } = await client.query(
+        `SELECT id, item_ref, status
+           FROM order_items
+          WHERE id = ANY($1::int[]) AND order_id = $2
+          FOR UPDATE`,
+        [pickedItemIds, orderId],
+      );
+      if (pickedRows.length !== pickedItemIds.length) {
+        await client.query("ROLLBACK");
+        return res
+          .status(404)
+          .json({ error: "One or more items do not belong to this order" });
+      }
+      const notReady = pickedRows.filter((r) => !isCollectableStatus(r.status));
+      if (notReady.length) {
+        await client.query("ROLLBACK");
+        return res.status(400).json({ error: notCollectableMessage(notReady) });
+      }
+    }
+
     const filesByReceiver = {};
     for (const f of files) {
       const match = f.fieldname.match(/^gatepass_(.+)$/);
@@ -6468,6 +6901,10 @@ export async function createOrderCollections(req, res) {
 
       insertedCollections.push({ id: collectionId, ...c });
     }
+
+    // Any collection (partial or full) moves the collected items to Shipment Delivered
+    await markItemsShipmentDelivered(client, req, pickedItemIds);
+
     await client.query(
       `UPDATE orders o
           SET qty_delivered = COALESCE((
@@ -7313,13 +7750,11 @@ export async function markOrderCollected(req, res) {
       });
     }
 
-    const OK = ["Ready for Delivery", "Shipment Delivered"];
-    const badItem = open.find((i) => !OK.includes(i.status));
-    if (badItem) {
+    // Fully collected needs EVERY open item to be Ready for Delivery / Shipment Delivered
+    const notReady = open.filter((i) => !isCollectableStatus(i.status));
+    if (notReady.length) {
       await client.query("ROLLBACK");
-      return res.status(400).json({
-        error: `Item ${badItem.item_ref} must be Ready for Delivery or Shipment Delivered`,
-      });
+      return res.status(400).json({ error: notCollectableMessage(notReady) });
     }
 
     const created = [];
@@ -7360,6 +7795,12 @@ export async function markOrderCollected(req, res) {
       );
       created.push(collectionId);
     }
+
+    await markItemsShipmentDelivered(
+      client,
+      req,
+      open.map((i) => i.id),
+    );
 
     await client.query(
       `UPDATE orders o

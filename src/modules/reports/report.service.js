@@ -3,6 +3,7 @@ import logger from "../../services/logger.js";
 import {
   buildRfdReport,
   buildCollectionsReport,
+  partyInvoices,
   REPORT_TZ,
 } from "../../services/reportBuilder.js";
 
@@ -30,10 +31,8 @@ const norm = (v) =>
     .trim()
     .toLowerCase();
 
-// "38053A" -> "38053" (partial shipments of one form share the invoice)
 const formKeyOf = (v) => norm(v).replace(/[a-z]+$/, "");
 
-// the single run of 4+ digits in a form / order number, no leading zeros
 const digitKeyOf = (v) => {
   const runs = String(v ?? "").match(/\d{4,}/g);
   return runs && runs.length === 1 ? runs[0].replace(/^0+/, "") || null : null;
@@ -66,21 +65,9 @@ const loadAssigns = async (itemIds) => {
   return mapAssigns(rows);
 };
 
-/* ------------------------------------------------------------------ *
- * Invoices
- *
- * An order is linked to its Zoho invoices through the order number on the
- * invoice (= the order's form number, rgl_booking_number). Zoho data is typed
- * by hand, so the link is tolerant: it also accepts a trailing letter
- * (38053A), a prefix / suffix around the number (RGL-38053), leading zeros,
- * and the order's booking ref in order_number or reference_number.
- * Only void invoices are skipped; drafts count, as on the Finance page.
- * ------------------------------------------------------------------ */
-
-// orders: [{ formNo, bookingRef }]
 const buildKeyIndex = (orders) => {
-  const exact = new Map(); // lower-case text -> form key
-  const digits = new Map(); // number without zeros -> form key
+  const exact = new Map();
+  const digits = new Map();
   const put = (m, k, fk) => {
     if (k && !m.has(k)) m.set(k, fk);
   };
@@ -112,7 +99,7 @@ const resolveFormKey = (inv, idx) => {
 const INVOICE_SQL = `
   SELECT order_number, reference_number,
          regexp_replace(lower(btrim(consignment_number)), '^c(?=[0-9])', '') AS cons,
-         currency_code,
+         customer_name, currency_code,
          COALESCE(total, 0)::float8   AS total,
          COALESCE(balance, 0)::float8 AS balance,
          exchange_rate::float8        AS rate,
@@ -161,6 +148,7 @@ const loadInvoices = async (orders, today) => {
     invoices.push({
       formKey,
       cons: i.cons,
+      customer: i.customer_name,
       currency: i.currency_code,
       total: i.total,
       balance: i.balance,
@@ -173,58 +161,71 @@ const loadInvoices = async (orders, today) => {
   return { fetched: rows.length, invoices, unmatched };
 };
 
-// consignment numbers whose destination place belongs to port Dubai
-// (consignments.destination = places.name, places.port = 'Dubai')
-const loadDubaiConsignments = async () => {
+const loadPortConsignments = async (column, port, tag) => {
+  if (!["destination", "origin"].includes(column))
+    throw new Error("bad column");
   const { rows } = await pool.query(
     `SELECT DISTINCT regexp_replace(lower(btrim(c.consignment_number)), '^c(?=[0-9])', '') AS cons
        FROM consignments c
-       JOIN places p ON lower(btrim(p.name)) = lower(btrim(c.destination))
-      WHERE lower(btrim(p.port)) = 'dubai'
+       JOIN places p ON lower(btrim(p.name)) = lower(btrim(c.${column}))
+      WHERE lower(btrim(p.port)) = $1
         AND c.consignment_number IS NOT NULL`,
+    [port],
   );
   const set = new Set(rows.map((r) => r.cons));
 
-  // diagnostics: how many consignments have a destination, and how many of
-  // those match a place (so a name mismatch is easy to spot)
   try {
     const { rows: st } = await pool.query(
       `SELECT COUNT(*)::int AS total,
-              COUNT(*) FILTER (WHERE NULLIF(btrim(c.destination), '') IS NOT NULL)::int AS with_dest,
+              COUNT(*) FILTER (WHERE NULLIF(btrim(c.${column}), '') IS NOT NULL)::int AS with_value,
               COUNT(*) FILTER (WHERE EXISTS (
-                SELECT 1 FROM places p WHERE lower(btrim(p.name)) = lower(btrim(c.destination))
+                SELECT 1 FROM places p WHERE lower(btrim(p.name)) = lower(btrim(c.${column}))
               ))::int AS place_matched,
               COUNT(*) FILTER (WHERE EXISTS (
                 SELECT 1 FROM places p
-                 WHERE lower(btrim(p.name)) = lower(btrim(c.destination))
-                   AND lower(btrim(p.port)) = 'dubai'
-              ))::int AS dubai
+                 WHERE lower(btrim(p.name)) = lower(btrim(c.${column}))
+                   AND lower(btrim(p.port)) = $1
+              ))::int AS port_matched
          FROM consignments c`,
+      [port],
     );
     const { rows: unm } = await pool.query(
-      `SELECT DISTINCT c.destination
+      `SELECT DISTINCT c.${column} AS v
          FROM consignments c
-        WHERE NULLIF(btrim(c.destination), '') IS NOT NULL
+        WHERE NULLIF(btrim(c.${column}), '') IS NOT NULL
           AND NOT EXISTS (
-            SELECT 1 FROM places p WHERE lower(btrim(p.name)) = lower(btrim(c.destination)))
+            SELECT 1 FROM places p WHERE lower(btrim(p.name)) = lower(btrim(c.${column})))
         LIMIT 10`,
     );
     const { rows: ports } = await pool.query(
-      `SELECT DISTINCT port FROM places WHERE port ILIKE '%dub%' LIMIT 10`,
+      `SELECT DISTINCT port FROM places WHERE port ILIKE $1 LIMIT 10`,
+      [`%${port.slice(0, 3)}%`],
     );
-    logger.info("[DUBAI-CHECK] consignments", {
+    logger.info(`[${tag}-CHECK] consignments`, {
+      column,
       ...st[0],
-      dubaiNumbers: [...set].slice(0, 10),
-      destinationsWithoutPlace: unm.map((r) => r.destination),
-      portValuesLikeDubai: ports.map((r) => r.port),
+      numbers: [...set].slice(0, 10),
+      valuesWithoutPlace: unm.map((r) => r.v),
+      portValuesLike: ports.map((r) => r.port),
     });
   } catch (err) {
-    logger.error("[DUBAI-CHECK] diagnostics failed", { err: err.message });
+    logger.error(`[${tag}-CHECK] diagnostics failed`, { err: err.message });
   }
   return set;
 };
 
-const isDubaiAssign = (set, a) =>
+const REGIONS = {
+  dubai: { column: "destination", port: "dubai", tag: "DUBAI" },
+  karachi: { column: "origin", port: "karachi", tag: "KARACHI" },
+};
+const loadRegionConsignments = (region) =>
+  loadPortConsignments(
+    REGIONS[region].column,
+    REGIONS[region].port,
+    REGIONS[region].tag,
+  );
+
+const isRegionAssign = (set, a) =>
   set.has(
     String(a.consignmentNumber ?? "")
       .trim()
@@ -232,7 +233,6 @@ const isDubaiAssign = (set, a) =>
       .replace(/^c(?=[0-9])/, ""),
   );
 
-// when nothing matched, log what the invoice table really looks like
 const logInvoiceSample = async (tag, orders) => {
   try {
     const { rows } = await pool.query(
@@ -248,30 +248,17 @@ const logInvoiceSample = async (tag, orders) => {
   }
 };
 
-/* ------------------------------------------------------------------ *
- * Warehouse outstanding report (consignments at "Ready for Delivery")
- * ------------------------------------------------------------------ */
-
 const RFD_STATUS = "Ready for Delivery";
 
-/**
- * Everything that is at Ready for Delivery right now, from the first record up
- * to today (no start date). RFD is mostly marked per order item, sometimes per
- * consignment, so both are checked and merged. Each order item appears once.
- *   - item-wise: the item's status (status, else consignment_status) is Ready for Delivery
- *   - consignment-wise: the item is assigned to a consignment at that status
- * Only what has not been collected yet (order_items.remaining_qty) is listed.
- */
 export const generateRfdReport = async (
   now = new Date(),
-  { dubaiOnly = false } = {},
+  { dubaiOnly = false, karachiOnly = false } = {},
 ) => {
   const t0 = Date.now();
   const today = dayKey(now);
   const empty = () =>
     buildRfdReport({ items: [], assigns: [], invoices: [], now });
 
-  // consignment-wise
   const { rows: consRows } = await pool.query(
     `SELECT id FROM consignments WHERE status = $1`,
     [RFD_STATUS],
@@ -296,7 +283,6 @@ export const generateRfdReport = async (
     consAssigns = mapAssigns(rows);
   }
 
-  // item-wise (order-wise)
   const { rows: statusRows } = await pool.query(
     `SELECT oi.id
        FROM order_items oi
@@ -306,8 +292,6 @@ export const generateRfdReport = async (
   const itemWiseIds = new Set(statusRows.map((r) => Number(r.id)));
   const itemAssigns = await loadAssigns([...itemWiseIds]);
 
-  // one entry per order item: item-wise items keep all their assignments,
-  // consignment-wise items only those in the RFD consignment(s)
   const assignsByItem = new Map();
   for (const a of itemAssigns) {
     if (!assignsByItem.has(a.detailId)) assignsByItem.set(a.detailId, []);
@@ -337,7 +321,6 @@ export const generateRfdReport = async (
     [itemIds],
   );
 
-  // still in the warehouse = not yet collected
   const items = itemRows
     .map((r) => {
       const id = Number(r.item_id);
@@ -346,7 +329,6 @@ export const generateRfdReport = async (
         0,
       );
       const total = Number(r.total_qty);
-      // remaining_qty is kept up to date by the collection endpoints
       const left = Number(r.remaining_qty);
       const remaining = itemWiseIds.has(id)
         ? left
@@ -366,19 +348,43 @@ export const generateRfdReport = async (
       };
     })
     .filter((i) => i.remaining > 0);
+
+  if (items.length) {
+    const { rows: done } = await pool.query(
+      `SELECT oi.order_id
+         FROM order_items oi
+         LEFT JOIN (SELECT order_item_id, SUM(qty_delivered)::float8 AS got
+                      FROM order_collection_items GROUP BY order_item_id) c
+                ON c.order_item_id = oi.id
+        WHERE oi.order_id = ANY($1::int[])
+        GROUP BY oi.order_id
+       HAVING BOOL_AND(COALESCE(oi.total_number, 0) > 0
+                       AND COALESCE(c.got, 0) >= oi.total_number)`,
+      [[...new Set(items.map((i) => i.orderId))]],
+    );
+    const fully = new Set(done.map((r) => Number(r.order_id)));
+    if (fully.size) {
+      logger.info("[RFD] fully collected orders excluded", {
+        count: fully.size,
+      });
+      for (let k = items.length - 1; k >= 0; k--)
+        if (fully.has(items[k].orderId)) items.splice(k, 1);
+    }
+  }
   if (!items.length) return empty();
 
   let rfdItems = items;
-  if (dubaiOnly) {
-    const dubai = await loadDubaiConsignments();
+  const region = dubaiOnly ? "dubai" : karachiOnly ? "karachi" : null;
+  if (region) {
+    const dubai = await loadRegionConsignments(region);
     for (const [id, list] of assignsByItem) {
       assignsByItem.set(
         id,
-        list.filter((a) => isDubaiAssign(dubai, a)),
+        list.filter((a) => isRegionAssign(dubai, a)),
       );
     }
     rfdItems = items.filter((i) => (assignsByItem.get(i.itemId) || []).length);
-    logger.info("[DUBAI-CHECK] RFD", {
+    logger.info(`[${REGIONS[region].tag}-CHECK] RFD`, {
       dubaiConsignments: dubai.size,
       itemsBefore: items.length,
       itemsDubai: rfdItems.length,
@@ -390,7 +396,7 @@ export const generateRfdReport = async (
     });
     if (!rfdItems.length) return empty();
   }
-  if (dubaiOnly) {
+  if (region) {
     items.length = 0;
     items.push(...rfdItems);
   }
@@ -415,12 +421,6 @@ export const generateRfdReport = async (
   return report;
 };
 
-/* ------------------------------------------------------------------ *
- * Warehouse delivery & collection report
- * ------------------------------------------------------------------ */
-
-// Orders released on an earlier day that still owe money stay in the daily
-// collection report until they are paid. How far back to look (days).
 const DUE_LOOKBACK_DAYS = Math.max(
   1,
   Number(process.env.REPORT_DUE_LOOKBACK_DAYS) || 365,
@@ -435,7 +435,7 @@ const hasDue = (invoices) =>
 
 export const generateCollectionsReport = async (
   now = new Date(),
-  { dubaiOnly = false } = {},
+  { dubaiOnly = false, karachiOnly = false } = {},
 ) => {
   const t0 = Date.now();
   const today = dayKey(now);
@@ -444,7 +444,6 @@ export const generateCollectionsReport = async (
             o.booking_ref, o.created_at AS order_created, s.sender_name,
             r.receiver_name, oc.collection_method, oc.collection_scope, oc.created_at`;
 
-  // released today
   const { rows: colRows } = await pool.query(
     `SELECT ${COL_COLS}
        FROM order_collections oc
@@ -455,7 +454,6 @@ export const generateCollectionsReport = async (
     [today, REPORT_TZ],
   );
 
-  // released on earlier days: the latest release of each order (candidates)
   const { rows: pastRows } = await pool.query(
     `SELECT DISTINCT ON (oc.order_id) ${COL_COLS}
        FROM order_collections oc
@@ -501,7 +499,6 @@ export const generateCollectionsReport = async (
     });
   if (!todays.length && !candidates.length) return emptyReport();
 
-  // invoices for every candidate, then keep only the ones still owing money
   const inv = await loadInvoices([...todays, ...candidates], today);
   const invForms = new Map();
   for (const i of inv.invoices) {
@@ -515,7 +512,11 @@ export const generateCollectionsReport = async (
     .filter((c) => {
       const fk = formKeyOf(c.formNo);
       if (!fk || todayForms.has(fk) || carriedForms.has(fk)) return false;
-      if (!hasDue(invForms.get(fk) || [])) return false;
+      const mine = partyInvoices(invForms.get(fk) || [], {
+        receiver: c.receiver,
+        sender: c.sender,
+      });
+      if (!hasDue(mine)) return false;
       carriedForms.add(fk);
       return true;
     });
@@ -546,10 +547,11 @@ export const generateCollectionsReport = async (
 
   let assigns = await loadAssigns([...new Set(items.map((i) => i.itemId))]);
 
-  if (dubaiOnly) {
-    const dubai = await loadDubaiConsignments();
-    assigns = assigns.filter((a) => isDubaiAssign(dubai, a));
-    logger.info("[DUBAI-CHECK] COLLECTIONS", {
+  const region = dubaiOnly ? "dubai" : karachiOnly ? "karachi" : null;
+  if (region) {
+    const dubai = await loadRegionConsignments(region);
+    assigns = assigns.filter((a) => isRegionAssign(dubai, a));
+    logger.info(`[${REGIONS[region].tag}-CHECK] COLLECTIONS`, {
       dubaiConsignments: dubai.size,
       assignsDubai: assigns.length,
     });
@@ -568,7 +570,23 @@ export const generateCollectionsReport = async (
     now,
   });
 
+  const ignored = [];
+  for (const c of collections) {
+    const all = invForms.get(formKeyOf(c.formNo)) || [];
+    const mine = new Set(
+      partyInvoices(all, { receiver: c.receiver, sender: c.sender }),
+    );
+    for (const i of all) {
+      if (!mine.has(i)) {
+        ignored.push(
+          `${c.formNo}:${i.customer}:${i.currency} ${i.total}/${i.balance}`,
+        );
+      }
+    }
+  }
+
   logger.info("[COLLECTIONS-REPORT] generated", {
+    otherCustomerInvoicesNotCounted: ignored.slice(0, 15),
     releasedToday: todays.length,
     carriedOverDue: carried.length,
     invoicesFetched: inv.fetched,

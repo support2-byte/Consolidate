@@ -7,9 +7,14 @@ export const getReportRecipients = () =>
     .map((s) => s.trim())
     .filter(Boolean);
 
-// extra daily recipient(s): only get the email when Dubai cargo is in it
 export const getReportDubaiRecipients = () =>
   String(process.env.RFD_REPORT_DUBAI_RECIPIENTS || "")
+    .split(/[,;\s]+/)
+    .map((s) => s.trim())
+    .filter(Boolean);
+
+export const getReportKarachiRecipients = () =>
+  String(process.env.RFD_REPORT_KARACHI_RECIPIENTS || "")
     .split(/[,;\s]+/)
     .map((s) => s.trim())
     .filter(Boolean);
@@ -20,10 +25,6 @@ export const getReportCc = () =>
     .map((s) => s.trim().toLowerCase())
     .filter(Boolean);
 
-/**
- * to / cc / bcc are optional lists. Without `to` the configured daily
- * recipients (RFD_REPORT_RECIPIENTS) are used, which is what the cron does.
- */
 export const sendReportEmail = async ({
   subject,
   html,
@@ -57,5 +58,4 @@ export const sendReportEmail = async ({
   return { recipients: toList, cc, bcc, messageId: info.messageId };
 };
 
-// kept for existing imports
 export const sendRfdReportEmail = sendReportEmail;
