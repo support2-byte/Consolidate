@@ -4,6 +4,8 @@ import {
   createCustomer,
   getCustomerById,
   getvendors,
+  getVendorsPanel,
+  getLastVendorSync,
   saveContacts,
   deleteContact,
   uploadDocument,
@@ -15,6 +17,7 @@ import {
   deleteCustomer,
 } from "./vendorController.js";
 import upload from "../../middleware/upload.js";
+import { requireAuth } from "../auth/auth.middleware.js";
 const router = express.Router();
 // const upload = multer({ storage: multer.memoryStorage() });
 
@@ -43,6 +46,22 @@ const router = express.Router();
  *         description: Invalid input
  */
 router.post("/", createCustomer);
+
+/**
+ * @swagger
+ * /api/vendors/vendorpanel:
+ *   get:
+ *     summary: Sync vendors from Zoho Books (mode=recent|full) and return the list
+ *     tags: [Vendors]
+ *     security:
+ *       - cookieAuth: []
+ *     responses:
+ *       200:
+ *         description: Vendors after sync
+ */
+router.get("/vendorpanel", requireAuth, getVendorsPanel);
+
+router.get("/last-sync", requireAuth, getLastVendorSync);
 
 /**
  * @swagger
@@ -238,16 +257,7 @@ router.delete("/:zoho_id/contacts/:contact_person_id", deleteContact);
  *       404:
  *         description: Vendor not found
  */
-router.post(
-  "/:zoho_id/documents",
-  (req, res, next) => {
-    console.log("Raw request body fields:", Object.keys(req.body));
-    console.log("Raw request files:", req.file);
-    next();
-  },
-  upload.single("file"),
-  uploadDocument,
-);
+router.post("/:zoho_id/documents", upload.single("file"), uploadDocument);
 
 /**
  * @swagger

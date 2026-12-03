@@ -5,64 +5,162 @@ import FormData from "form-data";
 import { v4 as uuidv4 } from "uuid";
 import path from "path";
 import { getZohoAccessToken } from "../../services/getZohoAccessToken.js";
+import logger from "../../services/logger.js";
 
 let zohoAccessToken = null;
 const ORG_ID = process.env.ZOHO_BOOKS_ORG_ID;
 
+async function logVendorSync(
+  req,
+  { mode, zohoId = null, status, message = null, fetched = 0 },
+) {
+  try {
+    await pool.query(
+      `INSERT INTO vendor_sync_log (mode, zoho_id, status, message, fetched, synced_by)
+       VALUES ($1, $2, $3, $4, $5, $6)`,
+      [mode, zohoId, status, message, fetched, req.user?.email ?? null],
+    );
+  } catch (err) {
+    logger.warn("Failed to log vendor sync", { message: err.message });
+  }
+}
+
+export async function getLastVendorSync(req, res) {
+  try {
+    const { rows } = await pool.query(
+      `SELECT l.mode, l.status, l.message, l.fetched, l.synced_at,
+              COALESCE(u.name, l.synced_by) AS synced_by
+       FROM vendor_sync_log l
+       LEFT JOIN users u ON LOWER(u.email) = LOWER(l.synced_by)
+       WHERE l.mode IN ('recent', 'full') AND l.status = 'success'
+       ORDER BY l.synced_at DESC
+       LIMIT 1`,
+    );
+    res.json(rows[0] || null);
+  } catch (err) {
+    logger.error("Failed to fetch last vendor sync", { message: err.message });
+    res.status(500).json({ error: "Failed to fetch last sync" });
+  }
+}
+
+// Local DB only - no Zoho call. Used when the Vendors page loads.
 export async function getvendors(req, res) {
   try {
-    const token = await getZohoAccessToken();
-    console.log("Fetched Zoho access token2222:", {
-      access_token: token,
-      scope: "ZohoBooks.fullaccess.all",
-    });
+    const { rows } = await pool.query(
+      "SELECT * FROM vendors ORDER BY created_time DESC",
+    );
+    res.json(rows);
+  } catch (err) {
+    logger.error("Failed to fetch vendors", { message: err.message });
+    res.status(500).json({ error: "Failed to fetch vendors" });
+  }
+}
 
-    const zohoRes = await axios.get(
-      "https://www.zohoapis.com/books/v3/contacts",
-      {
+// Zoho sync - only runs when the user clicks "Sync Zoho" (recent) or "Full Sync".
+export async function getVendorsPanel(req, res) {
+  try {
+    const { mode = "recent" } = req.query;
+    const isFull = mode === "full";
+
+    if (
+      isFull &&
+      !["admin", "super admin"].includes(req.user?.roleName?.toLowerCase())
+    ) {
+      return res.status(403).json({ error: "Only admins can run a full sync" });
+    }
+
+    if (!process.env.ZOHO_BOOKS_ORG_ID) {
+      throw new Error("Missing ZOHO_BOOKS_ORG_ID in environment variables");
+    }
+
+    const token = await getZohoAccessToken();
+    const baseUrl = "https://www.zohoapis.com/books/v3/contacts";
+
+    let since = null;
+    if (!isFull) {
+      const { rows: w } = await pool.query(
+        `SELECT MAX(modified_time) AS since FROM vendors`,
+      );
+      since = w[0].since ? new Date(w[0].since) : null;
+    }
+
+    let page = 1;
+    const per_page = 200;
+    const allVendors = [];
+    let hasMore = true;
+
+    while (hasMore) {
+      const zohoRes = await axios.get(baseUrl, {
         headers: {
           Authorization: `Zoho-oauthtoken ${token}`,
           "Content-Type": "application/json",
         },
-        params: { organization_id: process.env.ZOHO_BOOKS_ORG_ID },
-      },
-    );
+        params: {
+          organization_id: process.env.ZOHO_BOOKS_ORG_ID,
+          contact_type: "vendor",
+          page,
+          per_page,
+          ...(since && { sort_column: "last_modified_time", sort_order: "D" }),
+        },
+      });
 
-    console.log("Zoho Books response:", zohoRes.data);
-
-    const contacts = zohoRes.data.contacts || [];
-
-    if (contacts.length === 0) {
-      console.warn("No contacts found in Zoho Books response");
-    }
-
-    // Split contacts
-
-    const vendors = contacts.filter((c) => c.contact_type === "vendor");
-
-    // Insert/Update vendors
-    for (const c of vendors) {
-      if (!c.contact_id) {
-        console.warn("Skipping customer without contact_id:", c);
-        continue;
+      if (zohoRes.data.code !== 0) {
+        throw new Error(
+          `Zoho API error: ${zohoRes.data.message || "Unknown error"}`,
+        );
       }
 
+      let contacts = zohoRes.data.contacts || [];
+      let reachedOld = false;
+      if (since) {
+        const fresh = contacts.filter(
+          (c) => new Date(c.last_modified_time) > since,
+        );
+        reachedOld = fresh.length < contacts.length;
+        contacts = fresh;
+      }
+      allVendors.push(...contacts);
+
+      const pageContext = zohoRes.data.page_context || {};
+      hasMore = !reachedOld && (pageContext.has_more_page || false);
+
+      logger.info("Zoho vendor page fetched", {
+        page,
+        count: contacts.length,
+        total: allVendors.length,
+        hasMore,
+      });
+
+      page++;
+      if (hasMore) await new Promise((r) => setTimeout(r, 800));
+    }
+
+    for (const c of allVendors) {
+      if (!c.contact_id) continue;
+
+      const createdTime = c.created_time
+        ? new Date(c.created_time).toISOString()
+        : null;
+      const modifiedTime = c.last_modified_time
+        ? new Date(c.last_modified_time).toISOString()
+        : null;
+
       await pool.query(
-        `INSERT INTO vendors 
-        (zoho_id, contact_name, email, address, zoho_notes, associated_by, 
-         system_notes, contact_type, status, created_by, modified_by)
-       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
-       ON CONFLICT (zoho_id) DO UPDATE SET
-         contact_name = COALESCE(EXCLUDED.contact_name, vendors.contact_name),
-         email = COALESCE(EXCLUDED.email, vendors.email),
-         address = COALESCE(vendors.address, EXCLUDED.address),
-         zoho_notes = COALESCE(EXCLUDED.zoho_notes, vendors.zoho_notes),
-         associated_by = COALESCE(vendors.associated_by, EXCLUDED.associated_by),
-         system_notes = COALESCE(vendors.system_notes, EXCLUDED.system_notes),
-         contact_type = COALESCE(EXCLUDED.contact_type, vendors.contact_type),
-         status = COALESCE(EXCLUDED.status, vendors.status),
-         created_by = COALESCE(EXCLUDED.created_by, vendors.created_by),
-         modified_by = COALESCE(vendors.modified_by, EXCLUDED.modified_by)`,
+        `INSERT INTO vendors
+          (zoho_id, contact_name, email, address, zoho_notes, associated_by,
+           system_notes, contact_type, status, created_by, modified_by,
+           created_time, modified_time)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)
+         ON CONFLICT (zoho_id) DO UPDATE SET
+           contact_name  = COALESCE(EXCLUDED.contact_name, vendors.contact_name),
+           email         = COALESCE(EXCLUDED.email, vendors.email),
+           zoho_notes    = COALESCE(EXCLUDED.zoho_notes, vendors.zoho_notes),
+           contact_type  = COALESCE(EXCLUDED.contact_type, vendors.contact_type),
+           status        = COALESCE(EXCLUDED.status, vendors.status),
+           created_by    = COALESCE(EXCLUDED.created_by, vendors.created_by),
+           modified_by   = COALESCE(vendors.modified_by, EXCLUDED.modified_by),
+           created_time  = COALESCE(EXCLUDED.created_time, vendors.created_time),
+           modified_time = COALESCE(EXCLUDED.modified_time, vendors.modified_time)`,
         [
           c.contact_id,
           c.contact_name || null,
@@ -71,10 +169,12 @@ export async function getvendors(req, res) {
           c.notes || null,
           null,
           null,
-          c.contact_type || null, // ✅ now using contact_type
+          c.contact_type || null,
           c.status === "active",
           c.created_by_name || null,
           c.custom_fields?.cf_updated_by_name || c.updated_by_name || null,
+          createdTime,
+          modifiedTime,
         ],
       );
     }
@@ -83,22 +183,30 @@ export async function getvendors(req, res) {
       "SELECT * FROM vendors ORDER BY created_time DESC",
     );
 
+    await logVendorSync(req, {
+      mode: isFull ? "full" : "recent",
+      status: "success",
+      fetched: allVendors.length,
+    });
+
     res.json(rows);
-    console.log("Sent vendors and vendors response:", rows);
-    return;
   } catch (err) {
-    console.error("Zoho Books sync error:", {
-      message: err.message,
-      response: err.response?.data,
+    logger.error("Zoho vendor sync failed", {
+      message: err.response?.data?.message || err.message,
       status: err.response?.status,
     });
-    const errorMessage = err.response?.data?.message || err.message;
-    const statusCode = err.response?.status || 500;
-    res.status(statusCode).json({
-      error: `Failed to fetch contacts: ${errorMessage}`,
+    await logVendorSync(req, {
+      mode: req.query.mode === "full" ? "full" : "recent",
+      status: "failed",
+      message: err.response?.data?.message || err.message,
     });
+
+    const status = err.response?.status || 500;
+    const msg = err.response?.data?.message || err.message;
+    res.status(status).json({ error: `Failed to sync vendors: ${msg}` });
   }
 }
+
 export async function deleteCustomer(req, res) {
   const { zoho_id } = req.params; // we only need zoho_id for contacts
   const token = await getZohoAccessToken();
@@ -132,7 +240,10 @@ export async function deleteCustomer(req, res) {
       zoho_response: zohoRes.data,
     });
   } catch (err) {
-    console.error("Delete contact failed:", err.response?.data || err.message);
+    logger.error("Zoho delete failed", {
+      zoho_id,
+      message: err.response?.data?.message || err.message,
+    });
     res.status(err.response?.status || 500).json({
       error: err.response?.data?.message || "Failed to delete contact",
     });
@@ -144,11 +255,11 @@ export async function saveContacts(req, res) {
 
   // Input validation
   if (!zoho_id) {
-    console.error("Missing zoho_id in request body");
+    logger.warn("Missing zoho_id");
     return res.status(400).json({ error: "zoho_id is required" });
   }
   if (!Array.isArray(contacts) || contacts.length === 0) {
-    console.error("Invalid or empty contacts array");
+    logger.warn("Invalid or empty contacts array");
     return res
       .status(400)
       .json({ error: "Contacts array is required and must not be empty" });
@@ -157,10 +268,9 @@ export async function saveContacts(req, res) {
   try {
     const token = await getZohoAccessToken();
     if (!token) {
-      console.error("Failed to retrieve Zoho access token");
+      logger.error("Failed to retrieve Zoho access token");
       throw new Error("Failed to retrieve Zoho access token");
     }
-    console.log(`Zoho access token: ${token}`);
 
     // Verify zoho_id exists in Zoho Books
     try {
@@ -174,12 +284,11 @@ export async function saveContacts(req, res) {
           params: { organization_id: process.env.ZOHO_BOOKS_ORG_ID },
         },
       );
-      console.log(`Verified zoho_id: ${zoho_id}`, zohoResponse.data.contact);
     } catch (err) {
-      console.error(
-        `Invalid zoho_id: ${zoho_id}`,
-        err.response?.data || err.message,
-      );
+      logger.warn("Invalid zoho_id", {
+        zoho_id,
+        message: err.response?.data?.message || err.message,
+      });
       return res.status(400).json({
         error: `Invalid zoho_id: ${zoho_id}`,
         details: err.response?.data || err.message,
@@ -206,18 +315,13 @@ export async function saveContacts(req, res) {
         testErr.response?.status === 405 &&
         testErr.response?.data?.code === 37
       ) {
-        console.warn(
-          "Contact persons API is restricted",
-          testErr.response.data,
-        );
+        logger.warn("Contact persons API is restricted");
         isApiRestricted = true;
       }
     }
 
     if (isApiRestricted) {
-      console.error(
-        "Contact persons API is restricted, likely due to trial account",
-      );
+      logger.warn("Contact persons API restricted (likely trial account)");
       return res.status(400).json({
         error:
           "Creating or updating contact persons is not allowed, likely due to Zoho Books trial account restrictions",
@@ -264,10 +368,10 @@ export async function saveContacts(req, res) {
           }
         }
       } catch (err) {
-        console.error(
-          "Zoho contact save failed",
-          err.response?.data || err.message,
-        );
+        logger.error("Zoho contact save failed", {
+          zoho_id,
+          message: err.response?.data?.message || err.message,
+        });
         throw err;
       }
 
@@ -280,15 +384,12 @@ export async function saveContacts(req, res) {
       });
     }
 
-    console.log("Contacts saved successfully:", updatedContacts);
     res.status(200).json(updatedContacts);
   } catch (err) {
-    console.error("Save contacts failed:", {
-      message: err.message,
-      response: err.response?.data,
-      status: err.response?.status,
+    logger.error("Save contacts failed", {
       zoho_id,
-      contacts,
+      status: err.response?.status,
+      message: err.response?.data?.message || err.message,
     });
     res.status(err.response?.status || 500).json({
       error: err.response?.data?.message || "Failed to save contacts",
@@ -313,7 +414,10 @@ export async function deleteContact(req, res) {
     );
     res.status(200).json({ message: "Contact deleted successfully" });
   } catch (err) {
-    console.error("Delete contact failed:", err.response?.data || err.message);
+    logger.error("Zoho delete failed", {
+      zoho_id,
+      message: err.response?.data?.message || err.message,
+    });
     res.status(err.response?.status || 500).json({
       error: err.response?.data?.message || "Failed to delete contact",
     });
@@ -325,27 +429,21 @@ export async function uploadDocument(req, res) {
   const file = req.file;
 
   if (!zoho_id) {
-    console.error("Missing zoho_id in request body");
+    logger.warn("Missing zoho_id");
     return res.status(400).json({ error: "zoho_id is required" });
   }
   if (!file) {
-    console.error("No file uploaded in request");
+    logger.warn("No file uploaded in request");
     return res.status(400).json({ error: "File is required" });
   }
 
-  console.log("Received file:", {
-    path: file.path,
-    originalname: file.originalname,
-    mimetype: file.mimetype,
-    size: file.size,
-    zoho_id,
-  });
-
   try {
     await fs.promises.access(file.path, fs.constants.R_OK);
-    console.log(`File accessible at: ${file.path}`);
   } catch (err) {
-    console.error(`File not accessible at ${file.path}:`, err);
+    logger.error("Uploaded file not accessible", {
+      zoho_id,
+      message: err.message,
+    });
     return res
       .status(500)
       .json({ error: "File not accessible", details: err.message });
@@ -354,11 +452,10 @@ export async function uploadDocument(req, res) {
   try {
     const token = await getZohoAccessToken();
     if (!token) {
-      console.error("Failed to retrieve Zoho access token");
+      logger.error("Failed to retrieve Zoho access token");
       throw new Error("Failed to retrieve Zoho access token");
     }
 
-    console.log(`Verifying contact_id: ${zoho_id}`);
     try {
       const contactResponse = await axios.get(
         `https://www.zohoapis.com/books/v3/contacts/${zoho_id}`, // Update to .eu or your region
@@ -370,19 +467,17 @@ export async function uploadDocument(req, res) {
           params: { organization_id: process.env.ZOHO_BOOKS_ORG_ID },
         },
       );
-      console.log(`Contact verified:`, contactResponse.data.contact);
     } catch (err) {
-      console.error(
-        `Invalid contact_id: ${zoho_id}`,
-        err.response?.data || err.message,
-      );
+      logger.warn("Invalid contact_id", {
+        zoho_id,
+        message: err.response?.data?.message || err.message,
+      });
       return res.status(400).json({
         error: `Invalid contact_id: ${zoho_id}`,
         details: err.response?.data || err.message,
       });
     }
 
-    console.log(`Uploading document with contact_id: ${zoho_id}`);
     const formData = new FormData();
     const fileBuffer = await fs.promises.readFile(file.path);
     formData.append("document", fileBuffer, {
@@ -407,20 +502,12 @@ export async function uploadDocument(req, res) {
       },
     );
 
-    console.log(
-      "Zoho API full response:",
-      JSON.stringify(response.data, null, 2),
-    );
-
     if (!response.data.documents) {
-      console.error("Unexpected response structure:", response.data);
+      logger.error("Unexpected Zoho upload response structure");
       throw new Error("Zoho API response does not contain 'documents' object");
     }
 
     const document = response.data.documents;
-    console.log(
-      `Uploaded document contact_id: ${document.contact_id || "not set"}`,
-    );
 
     // Verify association by fetching document
     const verifyResponse = await axios.get(
@@ -433,12 +520,6 @@ export async function uploadDocument(req, res) {
         params: { organization_id: process.env.ZOHO_BOOKS_ORG_ID },
       },
     );
-    console.log(
-      "Document verification response:",
-      JSON.stringify(verifyResponse.data, null, 2),
-    );
-
-    console.log(`File retained at: ${file.path}`);
 
     res.status(200).json({
       document_id: document.document_id,
@@ -452,14 +533,11 @@ export async function uploadDocument(req, res) {
       uploaded_by: document.uploaded_by || "User",
     });
   } catch (err) {
-    console.error("Upload document failed:", {
-      message: err.message,
-      response: err.response?.data,
-      status: err.response?.status,
+    logger.error("Upload document failed", {
       zoho_id,
-      filename: file?.originalname,
+      status: err.response?.status,
+      message: err.response?.data?.message || err.message,
     });
-    console.log(`File retained on error at: ${file?.path}`);
     res.status(err.response?.status || 500).json({
       error: err.response?.data?.message || "Failed to upload document",
       details: err.response?.data || err.message,
@@ -471,20 +549,16 @@ export async function getDocuments(req, res) {
   const { zoho_id } = req.params;
 
   if (!zoho_id) {
-    console.error("Missing zoho_id in request");
+    logger.warn("Missing zoho_id");
     return res.status(400).json({ error: "zoho_id is required" });
   }
 
   try {
     const token = await getZohoAccessToken();
     if (!token) {
-      console.error("Failed to retrieve Zoho access token");
+      logger.error("Failed to retrieve Zoho access token");
       throw new Error("Failed to retrieve Zoho access token");
     }
-
-    console.log(
-      `Fetching documents for zoho_id: ${zoho_id}, organization_id: ${process.env.ZOHO_BOOKS_ORG_ID}`,
-    );
 
     const response = await axios.get(
       `https://www.zohoapis.com/books/v3/documents`, // Update to .eu or your region
@@ -500,11 +574,6 @@ export async function getDocuments(req, res) {
       },
     );
 
-    console.log(
-      "Zoho API documents response:",
-      JSON.stringify(response.data, null, 2),
-    );
-
     const documents = (response.data.documents || []).map((doc) => ({
       document_id: doc.document_id,
       file_name: doc.file_name,
@@ -517,14 +586,12 @@ export async function getDocuments(req, res) {
       uploaded_by: doc.uploaded_by || "User",
     }));
 
-    console.log("Mapped documents:", documents);
     res.status(200).json(documents);
   } catch (err) {
-    console.error("Error fetching documents:", {
-      message: err.message,
-      response: err.response?.data,
-      status: err.response?.status,
+    logger.error("Error fetching documents", {
       zoho_id,
+      status: err.response?.status,
+      message: err.response?.data?.message || err.message,
     });
     res.status(err.response?.status || 500).json({
       error: err.response?.data?.message || "Failed to fetch documents",
@@ -538,11 +605,7 @@ export async function updateDocument(req, res) {
   const { document_name } = req.body;
 
   if (!zoho_id || !document_id || !document_name) {
-    console.error("Missing required parameters", {
-      zoho_id,
-      document_id,
-      document_name,
-    });
+    logger.warn("Missing required parameters", { zoho_id, document_id });
     return res
       .status(400)
       .json({ error: "zoho_id, document_id, and document_name are required" });
@@ -551,11 +614,10 @@ export async function updateDocument(req, res) {
   try {
     const token = await getZohoAccessToken();
     if (!token) {
-      console.error("Failed to retrieve Zoho access token");
+      logger.error("Failed to retrieve Zoho access token");
       throw new Error("Failed to retrieve Zoho access token");
     }
 
-    console.log(`Updating document ${document_id} for zoho_id: ${zoho_id}`);
     const response = await axios.put(
       `https://www.zohoapis.com/books/v3/documents/${document_id}`, // Update to .eu or your region
       { document_name },
@@ -566,11 +628,6 @@ export async function updateDocument(req, res) {
         },
         params: { organization_id: process.env.ZOHO_BOOKS_ORG_ID },
       },
-    );
-
-    console.log(
-      "Zoho API update response:",
-      JSON.stringify(response.data, null, 2),
     );
 
     const document = response.data.document;
@@ -587,12 +644,11 @@ export async function updateDocument(req, res) {
       uploaded_by: document.uploaded_by || "User",
     });
   } catch (err) {
-    console.error("Update document failed:", {
-      message: err.message,
-      response: err.response?.data,
-      status: err.response?.status,
+    logger.error("Update document failed", {
       zoho_id,
       document_id,
+      status: err.response?.status,
+      message: err.response?.data?.message || err.message,
     });
     res.status(err.response?.status || 500).json({
       error: err.response?.data?.message || "Failed to update document",
@@ -635,11 +691,17 @@ export async function downloadDocument(req, res) {
       await fs.promises.access(filePath, fs.constants.R_OK);
       res.download(filePath, fileName);
     } catch (err) {
-      console.error(`File not found: ${filePath}`, err);
+      logger.warn("Document file not found on server", {
+        zoho_id,
+        document_id,
+      });
       res.status(404).json({ error: "File not found on server" });
     }
   } catch (err) {
-    console.error("Error downloading document:", err);
+    logger.error("Error downloading document", {
+      status: err.response?.status,
+      message: err.response?.data?.message || err.message,
+    });
     res.status(err.response?.status || 500).json({
       error: err.response?.data?.message || "Failed to download document",
       details: err.response?.data || err.message,
@@ -650,7 +712,7 @@ export async function deleteDocument(req, res) {
   const { zoho_id, document_id } = req.params;
 
   if (!zoho_id || !document_id) {
-    console.error("Missing required parameters", { zoho_id, document_id });
+    logger.warn("Missing required parameters", { zoho_id, document_id });
     return res
       .status(400)
       .json({ error: "zoho_id and document_id are required" });
@@ -659,11 +721,10 @@ export async function deleteDocument(req, res) {
   try {
     const token = await getZohoAccessToken();
     if (!token) {
-      console.error("Failed to retrieve Zoho access token");
+      logger.error("Failed to retrieve Zoho access token");
       throw new Error("Failed to retrieve Zoho access token");
     }
 
-    console.log(`Deleting document ${document_id} for zoho_id: ${zoho_id}`);
     await axios.delete(
       `https://www.zohoapis.com/books/v3/documents/${document_id}`, // Update to .eu or your region
       {
@@ -677,12 +738,11 @@ export async function deleteDocument(req, res) {
 
     res.status(200).json({ message: "Document deleted successfully" });
   } catch (err) {
-    console.error("Delete document failed:", {
-      message: err.message,
-      response: err.response?.data,
-      status: err.response?.status,
+    logger.error("Delete document failed", {
       zoho_id,
       document_id,
+      status: err.response?.status,
+      message: err.response?.data?.message || err.message,
     });
     res.status(err.response?.status || 500).json({
       error: err.response?.data?.message || "Failed to delete document",
@@ -727,7 +787,6 @@ export async function updateCustomer(req, res) {
     );
 
     const zohoCustomer = zohoRes.data.contact;
-    console.log("Zoho update response:", zohoCustomer);
 
     const { rows } = await pool.query(
       `INSERT INTO vendors 
@@ -764,10 +823,13 @@ export async function updateCustomer(req, res) {
       ],
     );
 
-    console.log("Updated customer:", rows[0]);
     res.json(rows[0]);
   } catch (err) {
-    console.error("Update customer failed:", err.response?.data || err.message);
+    logger.error("Update vendor failed", {
+      zoho_id,
+      status: err.response?.status,
+      message: err.response?.data?.message || err.message,
+    });
     const errorMessage = err.response?.data?.message || err.message;
     const statusCode = err.response?.status || 500;
     res.status(statusCode).json({
@@ -856,10 +918,12 @@ export async function createCustomer(req, res) {
         zohoCustomer.updated_by_name || null,
       ],
     );
-    console.log("Created new customer:", rows[0]);
     res.status(201).json(rows[0]);
   } catch (err) {
-    console.error("Zoho API error:", err.response?.data || err.message);
+    logger.error("Create vendor failed", {
+      status: err.response?.status,
+      message: err.response?.data?.message || err.message,
+    });
     res.status(err.response?.status || 500).json({
       error: err.response?.data?.message || "Failed to create customer",
     });
@@ -939,17 +1003,17 @@ export async function getCustomerById(req, res) {
           null,
       ],
     );
-    console.log("Updated local customer record:", updatedRows[0]);
     res.json({
       ...updatedRows[0],
       contact_persons: contactPersons,
       documents: zohoCustomer.documents || [],
     });
   } catch (err) {
-    console.error(
-      "Fetch customer by ID failed:",
-      err.response?.data || err.message,
-    );
+    logger.error("Fetch vendor by ID failed", {
+      id,
+      status: err.response?.status,
+      message: err.response?.data?.message || err.message,
+    });
     res.status(err.response?.status || 500).json({
       error: err.response?.data?.message || "Failed to fetch customer",
     });
