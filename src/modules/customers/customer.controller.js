@@ -9,6 +9,34 @@ import logger from "../../services/logger.js";
 
 const ORG_ID = process.env.ZOHO_BOOKS_ORG_ID;
 
+// Turns a Zoho address object (or a legacy JSON string) into plain text.
+// Plain strings are returned as-is. Returns null when there is nothing to store.
+function formatAddress(addr) {
+  if (!addr) return null;
+  let obj = addr;
+  if (typeof addr === "string") {
+    const t = addr.trim();
+    if (!t.startsWith("{")) return t || null;
+    try {
+      obj = JSON.parse(t);
+    } catch {
+      return t;
+    }
+  }
+  if (typeof obj !== "object") return null;
+  const parts = [
+    obj.address,
+    obj.street2,
+    obj.city,
+    obj.state,
+    obj.zip,
+    obj.country,
+  ]
+    .map((p) => (p == null ? "" : String(p).trim()))
+    .filter(Boolean);
+  return parts.length ? parts.join(", ") : null;
+}
+
 async function logCustomerSync(
   req,
   { mode, zohoId = null, status, message = null, fetched = 0 },
@@ -68,10 +96,7 @@ export async function syncCustomer(req, res) {
       z.email ||
       z.contact_persons?.find((cp) => cp.is_primary_contact)?.email ||
       null;
-    const zohoAddress =
-      z.billing_address && !isEmptyAddress(z.billing_address)
-        ? JSON.stringify(z.billing_address)
-        : null;
+    const zohoAddress = formatAddress(z.billing_address);
 
     const { rows } = await pool.query(
       `UPDATE customers SET
@@ -221,9 +246,7 @@ export async function getCustomersPanel(req, res) {
     for (const c of allCustomers) {
       if (!c.contact_id) continue;
 
-      const addressStr = c.billing_address
-        ? JSON.stringify(c.billing_address)
-        : null;
+      const addressStr = formatAddress(c.billing_address);
       const createdTime = c.created_time
         ? new Date(c.created_time).toISOString()
         : null;
@@ -856,21 +879,18 @@ export async function updateCustomer(req, res) {
       if (zoho_notes !== undefined && zoho_notes !== "") {
         payload.notes = zoho_notes;
       }
-      if (address !== undefined && address !== "" && address !== null) {
-        try {
-          const addrObj =
-            typeof address === "string"
-              ? address.startsWith("{")
-                ? JSON.parse(address)
-                : { address: address }
-              : address;
-          payload.billing_address = addrObj;
-        } catch (e) {
-          console.warn(
-            "Invalid address format, skipping Zoho update for address:",
-            e.message,
-          );
-        }
+      const plainAddress = formatAddress(address);
+      if (plainAddress) {
+        // Full text goes on the main address line; other parts are cleared
+        // so Zoho and the local plain-text address stay consistent.
+        payload.billing_address = {
+          address: plainAddress,
+          street2: "",
+          city: "",
+          state: "",
+          zip: "",
+          country: "",
+        };
       }
 
       if (Object.keys(payload).length > 0) {
@@ -890,23 +910,9 @@ export async function updateCustomer(req, res) {
       }
     }
 
-    let addressStr = null;
-    if (
-      zohoCustomer.billing_address &&
-      !isEmptyAddress(zohoCustomer.billing_address)
-    ) {
-      addressStr = JSON.stringify(zohoCustomer.billing_address);
-    } else if (
-      address &&
-      !isEmptyAddress(
-        typeof address === "string" ? JSON.parse(address) : address,
-      )
-    ) {
-      addressStr =
-        typeof address === "string" ? address : JSON.stringify(address);
-    } else {
-      addressStr = currentCustomer.address || null;
-    }
+    // Prefer what the user just typed; otherwise keep the stored value (converted to plain text)
+    const addressStr =
+      formatAddress(address) || formatAddress(currentCustomer.address);
 
     const createdTime =
       zohoCustomer.created_time || currentCustomer.created_time || null;
@@ -1104,10 +1110,7 @@ export async function getCustomerById(req, res) {
           z.email ||
           z.contact_persons?.find((cp) => cp.is_primary_contact)?.email ||
           null;
-        const zohoAddress =
-          z.billing_address && !isEmptyAddress(z.billing_address)
-            ? JSON.stringify(z.billing_address)
-            : null;
+        const zohoAddress = formatAddress(z.billing_address);
 
         const { rows: updated } = await pool.query(
           `UPDATE customers SET
