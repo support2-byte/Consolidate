@@ -480,7 +480,30 @@ const groupByOrder = (docs) =>
 const counted = (docs) =>
   docs.filter((d) => !EXCLUDED_STATUSES.includes(d.status));
 
-const sum = (docs) => Number(docs.reduce((s, d) => s + d.total, 0).toFixed(2));
+// Amounts shown to users are always in AED. Same conversion as the Finance tab:
+// AED invoices use rate 1, everything else uses the exchange rate stored on the invoice.
+const AED = "AED";
+const aedRate = (d) =>
+  d.currency === AED ? 1 : Number(d.exchangeRate) || null;
+const aedAmounts = (docs) => {
+  let total = 0;
+  let balance = 0;
+  let rateMissing = false;
+  for (const d of docs) {
+    const rate = aedRate(d);
+    if (!rate) {
+      rateMissing = true;
+      continue;
+    }
+    total += d.total * rate;
+    balance += d.balance * rate;
+  }
+  return {
+    total: Number(total.toFixed(2)),
+    balance: Number(balance.toFixed(2)),
+    rateMissing,
+  };
+};
 
 const strip = ({ order_number, ...rest }) => rest;
 
@@ -536,6 +559,7 @@ export const loadPaymentData = async (orderId) => {
     pool.query(
       `SELECT invoice_number AS number, customer_name AS customer, status,
               total::float8 AS total, balance::float8 AS balance,
+              currency_code AS currency, exchange_rate::float8 AS "exchangeRate",
               order_number, consignment_number,
               to_char(last_payment_date, 'YYYY-MM-DD') AS "paidDate"
          FROM zoho_invoices
@@ -608,13 +632,16 @@ export const getReceiverPaymentMeta = async (orderId, data) => {
         .map((d) => d.paidDate)
         .filter(Boolean)
         .sort();
+      const aed = aedAmounts(live);
       return [
         r.id,
         {
           status,
           invoiceCount: live.length,
-          total: sum(live),
-          balance: Number(live.reduce((s, d) => s + d.balance, 0).toFixed(2)),
+          currency: AED,
+          total: aed.total,
+          balance: aed.balance,
+          rateMissing: aed.rateMissing,
           paidDate: status === "paid" ? paidDates.pop() || null : null,
         },
       ];
@@ -664,6 +691,7 @@ export const getReceiverParts = async (orderId, data) => {
             .filter(Boolean)
             .sort();
           const status = paymentStatusOf(g);
+          const aed = aedAmounts(live);
           return {
             part,
             status,
@@ -675,8 +703,10 @@ export const getReceiverParts = async (orderId, data) => {
                   .filter(Boolean),
               ),
             ],
-            total: sum(live),
-            balance: Number(live.reduce((s, d) => s + d.balance, 0).toFixed(2)),
+            currency: AED,
+            total: aed.total,
+            balance: aed.balance,
+            rateMissing: aed.rateMissing,
             paidDate: status === "paid" ? paidDates.pop() || null : null,
           };
         });

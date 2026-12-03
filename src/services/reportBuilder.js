@@ -1,6 +1,3 @@
-// Pure logic: turns raw DB rows into the report model. No DB / no I/O here,
-// so it can be unit-tested.
-
 export const FREE_STORAGE_DAYS = 3;
 export const REPORT_TZ = "Asia/Dubai";
 
@@ -8,7 +5,6 @@ const ymd = (v) => {
   if (!v) return null;
   const d = v instanceof Date ? v : new Date(v);
   if (isNaN(d.getTime())) return null;
-  // YYYY-MM-DD in UAE time
   return new Intl.DateTimeFormat("en-CA", {
     timeZone: REPORT_TZ,
     year: "numeric",
@@ -27,6 +23,23 @@ const stripC = (v) =>
     .trim()
     .replace(/^c(?=\d)/i, "");
 const consKey = (v) => stripC(v).toLowerCase();
+const normName = (v) =>
+  String(v ?? "")
+    .toLowerCase()
+    .replace(/[.,]/g, " ")
+    .replace(/\s+/g, " ")
+    .trim()
+    .replace(/^(mr|mrs|ms|miss|dr|eng|sir|madam)\b\s*/, "")
+    .trim();
+
+export const partyInvoices = (list, c) => {
+  const keys = new Set([normName(c.receiver), normName(c.sender)]);
+  keys.delete("");
+  if (!keys.size) return list;
+  const mine = list.filter((i) => keys.has(normName(i.customer)));
+  return mine.length ? mine : list;
+};
+
 const round2 = (n) => Number(Number(n || 0).toFixed(2));
 const curOf = (inv) => String(inv.currency || "AED").toUpperCase();
 const add = (map, key, n) => map.set(key, (map.get(key) || 0) + n);
@@ -35,7 +48,6 @@ const toList = (map) =>
     .sort(([a], [b]) => a.localeCompare(b))
     .map(([currency, amount]) => ({ currency, amount: round2(amount) }));
 
-// split `total` across weights, whole numbers, last/biggest takes the remainder
 const allocate = (total, weights) => {
   const sum = weights.reduce((a, b) => a + b, 0) || 1;
   const parts = weights.map((w) => Math.floor((total * w) / sum));
@@ -49,20 +61,10 @@ const allocate = (total, weights) => {
   return parts;
 };
 
-/**
- * Money summary of a list of invoices, same rules as the Finance page:
- *  - FCA      = invoice totals in the invoice's own currency (non-AED only)
- *  - balance  = unpaid part, in own currency (FCY) and converted to AED
- *  - AED      = amount * the invoice's exchange rate (AED invoices at 1)
- * An invoice with a foreign currency and no exchange rate is left out of the
- * AED figures and flagged (rateMissing).
- *
- * invoice: { currency, total, balance, rate, mode?, paidToday? }
- */
 const summarise = (invoices) => {
-  const fca = new Map(); // total, own currency, non-AED
-  const fcyBalance = new Map(); // unpaid, own currency, non-AED
-  let aedBalanceDirect = 0; // unpaid on AED invoices
+  const fca = new Map();
+  const fcyBalance = new Map();
+  let aedBalanceDirect = 0;
   let totalAed = 0;
   let balanceAed = 0;
   let rateMissing = false;
@@ -96,15 +98,6 @@ const summarise = (invoices) => {
   };
 };
 
-/**
- * items:    one per order item that is at RFD / Delivered with qty left
- *           { itemId, orderId, formNo, createdAt, senderName, receiverName,
- *             remaining, totalQty, weight, rfdTime }
- * assigns:  latest ASSIGN rows { detailId, consignmentNumber, containerNumber, assignedQty }
- * invoices: non-void { formKey, cons, currency, total, balance, rate }
- * now:      Date
- */
-// Paid / Partially paid / Unpaid / No invoice, from the order's invoices
 const payStatusOf = (invoices) => {
   const list = invoices.filter((i) => Number(i.total) > 0);
   if (!list.length) return "No invoice";
@@ -132,12 +125,11 @@ export const buildRfdReport = ({
     assignsByItem.get(a.detailId).push(a);
   }
 
-  const rows = new Map(); // key = consKey|orderId
+  const rows = new Map();
 
   for (const it of items) {
     const list = assignsByItem.get(it.itemId) || [];
 
-    // group the item's containers by consignment
     const groups = new Map();
     if (!list.length) {
       groups.set("", { consignment: null, containers: new Set(), qty: 1 });
@@ -196,9 +188,6 @@ export const buildRfdReport = ({
     });
   }
 
-  // invoices -> rows. An invoice goes to the row of its own consignment when
-  // the order is split over several consignments, otherwise to the order's
-  // first row, so nothing is counted twice.
   const rowsByForm = new Map();
   for (const r of rows.values()) {
     if (!rowsByForm.has(r.formKey)) rowsByForm.set(r.formKey, []);
@@ -221,7 +210,6 @@ export const buildRfdReport = ({
 
   let rateMissing = false;
   const out = [...rows.values()].map((r) => {
-    // RFD: latest of the row's items (same rule as the order RFD in the portal)
     const rfd = r.rfdDates.length ? [...r.rfdDates].sort().pop() : null;
     const days = rfd ? Math.max(0, todayNo - dayNumber(rfd)) : null;
     const billable =
@@ -243,11 +231,11 @@ export const buildRfdReport = ({
       rfdDate: rfd,
       days,
       billableDays: billable,
-      fca: s.fca, // invoice total, invoice currency (foreign only)
-      fcy: s.fcyBalance, // unpaid balance, invoice currency (foreign only)
-      aedBalanceDirect: s.aedBalanceDirect, // unpaid on AED invoices
-      invoicedAed: s.totalAed, // invoice total in AED
-      balanceAed: s.balanceAed, // unpaid balance in AED
+      fca: s.fca,
+      fcy: s.fcyBalance,
+      aedBalanceDirect: s.aedBalanceDirect,
+      invoicedAed: s.totalAed,
+      balanceAed: s.balanceAed,
       hasInvoice: r.invoices.length > 0,
       payStatus: payStatusOf(r.invoices),
       rateMissing: s.rateMissing,
@@ -308,15 +296,6 @@ const timeOf = (v) =>
     hour12: true,
   }).format(v instanceof Date ? v : new Date(v));
 
-/**
- * collections: { collectionId, orderId, formNo, orderCreated, sender, receiver,
- *                method, scope, createdAt }
- * items:       { collectionId, itemId, qty, totalQty, weight, rfdTime }
- * assigns:     { detailId, consignmentNumber, containerNumber }
- * invoices:    every non-void invoice of the listed orders
- *              { formKey, currency, total, balance, rate, mode, paidToday }
- *              paidToday = the invoice's last payment is dated today
- */
 export const buildCollectionsReport = ({
   collections,
   items,
@@ -337,8 +316,6 @@ export const buildCollectionsReport = ({
     itemsByCol.get(it.collectionId).push(it);
   }
 
-  // today's releases first (oldest first), then orders carried over from
-  // earlier days that still owe money (oldest first)
   const sorted = [...collections].sort(
     (a, b) =>
       Number(!!a.carried) - Number(!!b.carried) ||
@@ -350,7 +327,6 @@ export const buildCollectionsReport = ({
     if (!invByForm.has(inv.formKey)) invByForm.set(inv.formKey, []);
     invByForm.get(inv.formKey).push(inv);
   }
-  // an order's invoices are shown once (on its first release today)
   const invoiceTaken = new Set();
 
   let rateMissing = false;
@@ -386,17 +362,14 @@ export const buildCollectionsReport = ({
       .trim()
       .toLowerCase()
       .replace(/[a-z]+$/, "");
-    let orderInvoices = [];
-    if (!invoiceTaken.has(formKey)) {
-      invoiceTaken.add(formKey);
-      orderInvoices = invByForm.get(formKey) || [];
-    }
+    const orderInvoices = partyInvoices(
+      (invByForm.get(formKey) || []).filter((i) => !invoiceTaken.has(i)),
+      { receiver: c.receiver, sender: c.sender },
+    );
+    orderInvoices.forEach((i) => invoiceTaken.add(i));
 
-    // what the order owes / was invoiced (all its invoices)
     const s = summarise(orderInvoices);
 
-    // payments received on this order's invoices (any date), so released
-    // orders always show what the customer has paid
     const paidByCur = new Map();
     const modes = new Set();
     let paidAed = 0;
@@ -435,12 +408,12 @@ export const buildCollectionsReport = ({
       releaseTime: timeOf(c.createdAt),
       method: c.method || "-",
       scope: /partial/i.test(c.scope || "") ? "Partial" : "Full",
-      fca: s.fca, // invoice total, invoice currency (foreign only)
-      fcy: toList(paidByCur), // collected today, invoice currency (incl. AED)
+      fca: s.fca,
+      fcy: toList(paidByCur),
       payMode: [...modes].join(", "),
-      amountAed: round2(paidAed), // collected today, AED
-      invoicedAed: s.totalAed, // invoice total on the order, AED
-      balanceAed: s.balanceAed, // still unpaid on the order, AED
+      amountAed: round2(paidAed),
+      invoicedAed: s.totalAed,
+      balanceAed: s.balanceAed,
       hasInvoice: orderInvoices.length > 0,
       rateMissing: s.rateMissing || paidMissing,
     };

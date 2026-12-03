@@ -9,6 +9,34 @@ import logger from "../../services/logger.js";
 
 const ORG_ID = process.env.ZOHO_BOOKS_ORG_ID;
 
+// Turns a Zoho address object (or a legacy JSON string) into plain text.
+// Plain strings are returned as-is. Returns null when there is nothing to store.
+function formatAddress(addr) {
+  if (!addr) return null;
+  let obj = addr;
+  if (typeof addr === "string") {
+    const t = addr.trim();
+    if (!t.startsWith("{")) return t || null;
+    try {
+      obj = JSON.parse(t);
+    } catch {
+      return t;
+    }
+  }
+  if (typeof obj !== "object") return null;
+  const parts = [
+    obj.address,
+    obj.street2,
+    obj.city,
+    obj.state,
+    obj.zip,
+    obj.country,
+  ]
+    .map((p) => (p == null ? "" : String(p).trim()))
+    .filter(Boolean);
+  return parts.length ? parts.join(", ") : null;
+}
+
 async function logCustomerSync(
   req,
   { mode, zohoId = null, status, message = null, fetched = 0 },
@@ -68,10 +96,7 @@ export async function syncCustomer(req, res) {
       z.email ||
       z.contact_persons?.find((cp) => cp.is_primary_contact)?.email ||
       null;
-    const zohoAddress =
-      z.billing_address && !isEmptyAddress(z.billing_address)
-        ? JSON.stringify(z.billing_address)
-        : null;
+    const zohoAddress = formatAddress(z.billing_address);
 
     const { rows } = await pool.query(
       `UPDATE customers SET
@@ -81,11 +106,10 @@ export async function syncCustomer(req, res) {
          address       = COALESCE($5, address),
          zoho_notes    = COALESCE($6, zoho_notes),
          contact_type  = COALESCE($7, contact_type),
-         status        = $8,
-         created_by    = COALESCE($9, created_by),
-         modified_by   = COALESCE($10, modified_by),
-         created_time  = COALESCE($11, created_time),
-         modified_time = COALESCE($12, modified_time)
+         created_by    = COALESCE($8, created_by),
+         modified_by   = COALESCE($9, modified_by),
+         created_time  = COALESCE($10, created_time),
+         modified_time = COALESCE($11, modified_time)
        WHERE zoho_id = $1
        RETURNING *`,
       [
@@ -96,7 +120,6 @@ export async function syncCustomer(req, res) {
         zohoAddress,
         z.notes || null,
         z.contact_type || null,
-        z.status === "active",
         z.created_by_name || null,
         z.custom_fields?.find((cf) => cf.label === "Updated By")?.value || null,
         z.created_time ? new Date(z.created_time).toISOString() : null,
@@ -135,6 +158,34 @@ export async function syncCustomer(req, res) {
     res.status(status).json({
       error: `Failed to sync customer: ${err.response?.data?.message || err.message}`,
     });
+  }
+}
+
+// Local-only active/inactive toggle. Does not touch Zoho or modified_time
+// (modified_time is used as the "recent sync" watermark).
+export async function setCustomerStatus(req, res) {
+  const { zoho_id } = req.params;
+  const { status } = req.body ?? {};
+
+  if (typeof status !== "boolean") {
+    return res.status(400).json({ error: "status must be a boolean" });
+  }
+
+  try {
+    const { rows } = await pool.query(
+      `UPDATE customers SET status = $1 WHERE zoho_id = $2 RETURNING zoho_id, status`,
+      [status, zoho_id],
+    );
+    if (!rows.length) {
+      return res.status(404).json({ error: "Customer not found" });
+    }
+    res.json(rows[0]);
+  } catch (err) {
+    logger.error("Failed to update customer status", {
+      zoho_id,
+      message: err.message,
+    });
+    res.status(500).json({ error: "Failed to update customer status" });
   }
 }
 
@@ -221,9 +272,7 @@ export async function getCustomersPanel(req, res) {
     for (const c of allCustomers) {
       if (!c.contact_id) continue;
 
-      const addressStr = c.billing_address
-        ? JSON.stringify(c.billing_address)
-        : null;
+      const addressStr = formatAddress(c.billing_address);
       const createdTime = c.created_time
         ? new Date(c.created_time).toISOString()
         : null;
@@ -243,7 +292,6 @@ export async function getCustomersPanel(req, res) {
            address       = EXCLUDED.address,
            zoho_notes    = EXCLUDED.zoho_notes,
            contact_type  = EXCLUDED.contact_type,
-           status        = EXCLUDED.status,
            created_by    = EXCLUDED.created_by,
            modified_by   = EXCLUDED.modified_by,
            created_time  = EXCLUDED.created_time,
@@ -824,6 +872,7 @@ export async function updateCustomer(req, res) {
     associated_by,
     system_notes,
     type,
+    status,
     contact_type: bodyContactType,
   } = req.body;
 
@@ -856,21 +905,18 @@ export async function updateCustomer(req, res) {
       if (zoho_notes !== undefined && zoho_notes !== "") {
         payload.notes = zoho_notes;
       }
-      if (address !== undefined && address !== "" && address !== null) {
-        try {
-          const addrObj =
-            typeof address === "string"
-              ? address.startsWith("{")
-                ? JSON.parse(address)
-                : { address: address }
-              : address;
-          payload.billing_address = addrObj;
-        } catch (e) {
-          console.warn(
-            "Invalid address format, skipping Zoho update for address:",
-            e.message,
-          );
-        }
+      const plainAddress = formatAddress(address);
+      if (plainAddress) {
+        // Full text goes on the main address line; other parts are cleared
+        // so Zoho and the local plain-text address stay consistent.
+        payload.billing_address = {
+          address: plainAddress,
+          street2: "",
+          city: "",
+          state: "",
+          zip: "",
+          country: "",
+        };
       }
 
       if (Object.keys(payload).length > 0) {
@@ -890,23 +936,9 @@ export async function updateCustomer(req, res) {
       }
     }
 
-    let addressStr = null;
-    if (
-      zohoCustomer.billing_address &&
-      !isEmptyAddress(zohoCustomer.billing_address)
-    ) {
-      addressStr = JSON.stringify(zohoCustomer.billing_address);
-    } else if (
-      address &&
-      !isEmptyAddress(
-        typeof address === "string" ? JSON.parse(address) : address,
-      )
-    ) {
-      addressStr =
-        typeof address === "string" ? address : JSON.stringify(address);
-    } else {
-      addressStr = currentCustomer.address || null;
-    }
+    // Prefer what the user just typed; otherwise keep the stored value (converted to plain text)
+    const addressStr =
+      formatAddress(address) || formatAddress(currentCustomer.address);
 
     const createdTime =
       zohoCustomer.created_time || currentCustomer.created_time || null;
@@ -953,7 +985,7 @@ export async function updateCustomer(req, res) {
           : currentCustomer.system_notes,
         type || currentCustomer.type || null,
         currentCustomer.contact_type,
-        zohoCustomer.status === "active" || currentCustomer.status,
+        typeof status === "boolean" ? status : currentCustomer.status,
         zohoCustomer.created_by_name || currentCustomer.created_by || null,
         zohoCustomer.updated_by_name || currentCustomer.modified_by || null,
         createdTime,
@@ -1104,10 +1136,7 @@ export async function getCustomerById(req, res) {
           z.email ||
           z.contact_persons?.find((cp) => cp.is_primary_contact)?.email ||
           null;
-        const zohoAddress =
-          z.billing_address && !isEmptyAddress(z.billing_address)
-            ? JSON.stringify(z.billing_address)
-            : null;
+        const zohoAddress = formatAddress(z.billing_address);
 
         const { rows: updated } = await pool.query(
           `UPDATE customers SET
@@ -1115,8 +1144,7 @@ export async function getCustomerById(req, res) {
              email        = COALESCE($3, email),
              phone_number = COALESCE($4, phone_number),
              address      = COALESCE($5, address),
-             zoho_notes   = COALESCE($6, zoho_notes),
-             status       = $7
+             zoho_notes   = COALESCE($6, zoho_notes)
            WHERE zoho_id = $1
            RETURNING *`,
           [
@@ -1126,7 +1154,6 @@ export async function getCustomerById(req, res) {
             z.phone || z.mobile || null,
             zohoAddress,
             z.notes || null,
-            z.status === "active",
           ],
         );
         customer = updated[0] || customer;
