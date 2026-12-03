@@ -1319,7 +1319,7 @@ export async function updateOrder(req, res) {
 const isTrue = (v) => v === true || v === "true";
 
 function buildOrdersWhere(filters = {}) {
-  const { search, status, partial, noTracking } = filters;
+  const { search, status, partial, noTracking, multipleContainers } = filters;
 
   const params = [];
   const where = [];
@@ -1377,6 +1377,24 @@ function buildOrdersWhere(filters = {}) {
     where.push(`(o.tracking_id IS NULL OR TRIM(o.tracking_id) = '')`);
   }
 
+  if (isTrue(multipleContainers)) {
+    // active assignments only (latest history row per item/container/consignment)
+    where.push(`
+        EXISTS (
+          SELECT 1
+          FROM (
+            SELECT DISTINCT ON (h.detail_id, h.cid, h.consignment_id)
+                   h.cid, h.action_type
+              FROM container_assignment_history h
+             WHERE h.order_id = o.id
+             ORDER BY h.detail_id, h.cid, h.consignment_id, h.id DESC
+          ) a
+          WHERE a.action_type = 'ASSIGN'
+          HAVING COUNT(DISTINCT a.cid) > 1
+        )
+      `);
+  }
+
   const whereClause = where.length > 0 ? `WHERE ${where.join(" AND ")}` : "";
   return { params, whereClause };
 }
@@ -1402,6 +1420,7 @@ export const getOrders = async (req, res) => {
         o.place_of_delivery,
         o.created_at,
         o.qty_delivered AS order_qty_delivered,
+        COALESCE(cc.container_count, 0) AS container_count,
 
         s.sender_name,
 
@@ -1639,6 +1658,18 @@ export const getOrders = async (req, res) => {
         WHERE r.order_id = o.id
       ) order_totals ON true
 
+      LEFT JOIN LATERAL (
+        SELECT COUNT(DISTINCT a.cid)::int AS container_count
+        FROM (
+          SELECT DISTINCT ON (h.detail_id, h.cid, h.consignment_id)
+                 h.cid, h.action_type
+            FROM container_assignment_history h
+           WHERE h.order_id = o.id
+           ORDER BY h.detail_id, h.cid, h.consignment_id, h.id DESC
+        ) a
+        WHERE a.action_type = 'ASSIGN'
+      ) cc ON true
+
       ${whereClause}
 
       ORDER BY o.created_at DESC
@@ -1683,16 +1714,6 @@ export const getOrders = async (req, res) => {
   }
 };
 
-// ---------------------------------------------------------------------------
-// Export: ONE endpoint, ONE round trip.
-// POST /api/orders/export
-//   body: { ids?: number[], filters?: { status, search, partial, noTracking } }
-//   - ids given      -> export exactly those orders
-//   - no ids         -> export every order matching `filters`
-//   - no filters     -> export ALL orders (every status)
-// Returns the three sheets worth of rows, built with set-based queries
-// (4 queries total, no matter how many orders are exported).
-// ---------------------------------------------------------------------------
 const EXPORT_MAX_ORDERS = 20000;
 
 const KYC_JOIN = (refCol, alias) => `
@@ -1704,7 +1725,6 @@ const KYC_JOIN = (refCol, alias) => `
     LIMIT 1
   ) ${alias} ON TRUE`;
 
-// Same precedence the PDFs use: approved KYC > customer record > raw value.
 const partyField = (kycApproved, kycVal, custVal, rawVal) =>
   kycApproved ? kycVal || "" : custVal || rawVal || "";
 
@@ -1712,7 +1732,6 @@ export async function exportOrders(req, res) {
   try {
     const body = req.body || {};
 
-    // 1) Resolve which orders to export
     let orderIds;
     const requested = Array.isArray(body.ids)
       ? [...new Set(body.ids.map(Number))].filter(
@@ -1757,7 +1776,6 @@ export async function exportOrders(req, res) {
       });
     }
 
-    // 2) Everything else in 4 parallel set-based queries
     const [ordersQ, itemsQ, receiversQ, assignQ] = await Promise.all([
       pool.query(
         `
@@ -1839,8 +1857,6 @@ export async function exportOrders(req, res) {
         [orderIds],
       ),
 
-      // Current assignments only: latest history row per (item, container,
-      // consignment), kept when that row is an ASSIGN (i.e. not released).
       pool.query(
         `
         SELECT
@@ -1870,7 +1886,6 @@ export async function exportOrders(req, res) {
       ),
     ]);
 
-    // 3) Index + build rows
     const num = (v) => Number(v) || 0;
 
     const orderById = new Map();
@@ -4427,6 +4442,42 @@ export async function removeReceiver(req, res) {
 const httpError = (status, message) =>
   Object.assign(new Error(message), { status });
 
+// An item can only be collected (partial or full) once it is Ready for Delivery,
+// or when it is already Shipment Delivered (e.g. a later partial collection).
+const DELIVERED_STATUS = "Shipment Delivered";
+const COLLECTABLE_STATUSES = ["Ready for Delivery", DELIVERED_STATUS];
+const isCollectableStatus = (status) =>
+  COLLECTABLE_STATUSES.some(
+    (s) =>
+      s.toLowerCase() ===
+      String(status ?? "")
+        .trim()
+        .toLowerCase(),
+  );
+const notCollectableMessage = (items) =>
+  `Only items that are Ready for Delivery or Shipment Delivered can be collected. Not eligible: ${items
+    .map((i) => `${i.item_ref} (${i.status || "Created"})`)
+    .join(", ")}`;
+
+// Moves the given items to "Shipment Delivered" (tracking row, item/receiver/order
+// status sync, status emails and delivered roll-up) inside the caller's transaction.
+async function markItemsShipmentDelivered(client, req, itemIds) {
+  const ids = [...new Set((itemIds || []).map(Number).filter(Boolean))];
+  if (!ids.length) return [];
+  const statusRow = await getStatusRow(client, "order", DELIVERED_STATUS);
+  if (!statusRow) {
+    throw new Error(`Status "${DELIVERED_STATUS}" is not configured`);
+  }
+  const eta = (await calculateETA(client, statusRow.order_status))?.eta ?? null;
+  return applyItemStatus(client, {
+    itemIds: ids,
+    statusRow,
+    eta,
+    createdBy: req.user?.email || req.user?.username || "system",
+    moduleId: 5,
+  });
+}
+
 async function resolveItemContainer(client, orderId, itemRef, cid) {
   const { rows } = await client.query(
     `SELECT DISTINCT x.cid FROM (
@@ -6642,6 +6693,35 @@ export async function createOrderCollections(req, res) {
       });
     }
 
+    // Every item being collected must belong to this order and be collectable.
+    const pickedItemIds = [
+      ...new Set(
+        collections.flatMap((c) =>
+          (c.items || []).map((it) => Number(it.orderItemId)).filter(Boolean),
+        ),
+      ),
+    ];
+    if (pickedItemIds.length) {
+      const { rows: pickedRows } = await client.query(
+        `SELECT id, item_ref, status
+           FROM order_items
+          WHERE id = ANY($1::int[]) AND order_id = $2
+          FOR UPDATE`,
+        [pickedItemIds, orderId],
+      );
+      if (pickedRows.length !== pickedItemIds.length) {
+        await client.query("ROLLBACK");
+        return res
+          .status(404)
+          .json({ error: "One or more items do not belong to this order" });
+      }
+      const notReady = pickedRows.filter((r) => !isCollectableStatus(r.status));
+      if (notReady.length) {
+        await client.query("ROLLBACK");
+        return res.status(400).json({ error: notCollectableMessage(notReady) });
+      }
+    }
+
     const filesByReceiver = {};
     for (const f of files) {
       const match = f.fieldname.match(/^gatepass_(.+)$/);
@@ -6821,6 +6901,10 @@ export async function createOrderCollections(req, res) {
 
       insertedCollections.push({ id: collectionId, ...c });
     }
+
+    // Any collection (partial or full) moves the collected items to Shipment Delivered
+    await markItemsShipmentDelivered(client, req, pickedItemIds);
+
     await client.query(
       `UPDATE orders o
           SET qty_delivered = COALESCE((
@@ -7666,13 +7750,11 @@ export async function markOrderCollected(req, res) {
       });
     }
 
-    const OK = ["Ready for Delivery", "Shipment Delivered"];
-    const badItem = open.find((i) => !OK.includes(i.status));
-    if (badItem) {
+    // Fully collected needs EVERY open item to be Ready for Delivery / Shipment Delivered
+    const notReady = open.filter((i) => !isCollectableStatus(i.status));
+    if (notReady.length) {
       await client.query("ROLLBACK");
-      return res.status(400).json({
-        error: `Item ${badItem.item_ref} must be Ready for Delivery or Shipment Delivered`,
-      });
+      return res.status(400).json({ error: notCollectableMessage(notReady) });
     }
 
     const created = [];
@@ -7713,6 +7795,12 @@ export async function markOrderCollected(req, res) {
       );
       created.push(collectionId);
     }
+
+    await markItemsShipmentDelivered(
+      client,
+      req,
+      open.map((i) => i.id),
+    );
 
     await client.query(
       `UPDATE orders o
