@@ -277,19 +277,19 @@ const collectionsVariant = (report, o, v) => {
 export const collectedSpec = (report, o) =>
   collectionsVariant(report, o, (base, day, n) => ({
     kind: "collected",
-    title: "Daily Warehouse Collected Report",
+    title: "Daily Warehouse Collection Report",
     subtitle: `Collections created today · ${String(fmtDay(report.reportDate)).replace(/ /g, "-")}`,
     emptyText: "No collection was created today.",
-    subject: `Daily Warehouse Collected Report - ${day} (${n}, AED ${money(report.tiles.collectedAed)})`,
-    fileName: `Collected-${report.reportDate}.pdf`,
+    subject: `Daily Warehouse Collection Report - ${day} (${n}, AED ${money(report.tiles.collectedAed)})`,
+    fileName: `Daily-Collection-${report.reportDate}.pdf`,
   }));
 
 export const dueSpec = (report, o) =>
   collectionsVariant(report, o, (base, day, n) => ({
     kind: "due",
-    title: "Daily Warehouse Due Collection Report",
+    title: "Collection Report with Due Payments",
     subtitle: `Collected orders with a balance still to collect from the client · ${String(fmtDay(report.reportDate)).replace(/ /g, "-")}`,
     emptyText: "No collected order has a balance due.",
-    subject: `Daily Warehouse Due Collection Report - ${day} (${n}, AED ${money(report.rows.reduce((s, x) => s + (x.balanceAed || 0), 0))} due)`,
-    fileName: `Due-Collection-${report.reportDate}.pdf`,
+    subject: `Collection Report with Due Payments - ${day} (${n}, AED ${money(report.rows.reduce((s, x) => s + (x.balanceAed || 0), 0))} due)`,
+    fileName: `Collection-Due-Payments-${report.reportDate}.pdf`,
   }));
