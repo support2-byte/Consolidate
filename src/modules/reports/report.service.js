@@ -480,7 +480,7 @@ const hasDue = (invoices) =>
 
 export const generateCollectionsReport = async (
   now = new Date(),
-  { dubaiOnly = false, karachiOnly = false } = {},
+  { dubaiOnly = false, karachiOnly = false, view = "all" } = {},
 ) => {
   const t0 = Date.now();
   const today = dayKey(now);
@@ -561,6 +561,7 @@ export const generateCollectionsReport = async (
       assigns: [],
       invoices: [],
       now,
+      view,
     });
   if (!todays.length && !candidates.length) return emptyReport();
 
@@ -634,6 +635,7 @@ export const generateCollectionsReport = async (
     assigns,
     invoices: inv.invoices,
     now,
+    view,
   });
 
   // invoices on these orders that belong to other customers (not counted)

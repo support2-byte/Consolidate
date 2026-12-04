@@ -172,6 +172,14 @@ export async function sendOrderEmail(toEmails, templateData) {
     return { success: false, message: "No valid recipients" };
   }
 
+  logger.info("Building notification email", {
+    refId: templateData.refId,
+    statusLabel: templateData.statusLabel,
+    isNewOrder: !!templateData.isNewOrder,
+    etaFormatted: templateData.etaFormatted || null,
+    recipients: emails.length,
+  });
+
   const html = templateData.isNewOrder
     ? buildOrderCreatedHtml(templateData)
     : buildShipmentUpdateHtml(templateData);
@@ -240,12 +248,14 @@ async function resolveTarget(trackingId) {
     `SELECT o.id AS order_id, o.rgl_booking_number, o.status AS order_status,
             oi.id AS item_id, oi.status AS item_status,
             pol.name AS pol_name, pod.name AS pod_name,
-            CASE WHEN oi.id IS NULL THEN o.eta ELSE (
+            o.eta AS order_eta,
+            (
               SELECT ot.eta FROM order_tracking ot
-               WHERE ot.order_id = o.id AND ot.item_ref = oi.item_ref
+               WHERE ot.order_id = o.id AND oi.id IS NOT NULL
+                 AND ot.item_ref = oi.item_ref
                  AND ot.eta IS NOT NULL
                ORDER BY ot.created_time DESC, ot.id DESC LIMIT 1
-            ) END AS eta
+            ) AS item_eta
        FROM orders o
        LEFT JOIN order_items oi
               ON oi.order_id = o.id AND UPPER(oi.tracking_id) = $1
@@ -255,7 +265,26 @@ async function resolveTarget(trackingId) {
       LIMIT 1`,
     [tid],
   );
-  return rows[0] || null;
+  const row = rows[0] || null;
+  if (row) {
+    // Item ETA (latest tracking row) first, then fall back to the order ETA.
+    row.eta = row.item_eta || row.order_eta || null;
+    row.eta_source = row.item_eta
+      ? "order_tracking"
+      : row.order_eta
+        ? "orders"
+        : "none";
+  }
+  logger.info("Resolved email target", {
+    trackingId: tid,
+    found: !!row,
+    orderId: row?.order_id,
+    itemId: row?.item_id,
+    itemEta: row?.item_eta ?? null,
+    orderEta: row?.order_eta ?? null,
+    etaSource: row?.eta_source,
+  });
+  return row;
 }
 
 async function sendTrackingEmail({
@@ -263,6 +292,7 @@ async function sendTrackingEmail({
   trackingId,
   recipientType,
   receiverName,
+  eta,
   isNewOrder = false,
 }) {
   if (!email || typeof email !== "string" || !email.includes("@")) {
@@ -292,6 +322,20 @@ async function sendTrackingEmail({
       : await getSubscribedEmails(trackingId, t.order_id);
   const emails = mergeRecipients([email.trim()], subscribers);
 
+  // Caller-supplied ETA (e.g. just saved in the same request) wins over DB lookup.
+  const resolvedEta = eta || t.eta || null;
+  const etaFormatted = resolvedEta ? formatDate(resolvedEta) : "";
+  if (!etaFormatted) {
+    logger.warn("ETA missing for notification email", {
+      trackingId,
+      isNewOrder,
+      status,
+      callerEta: eta ?? null,
+      itemEta: t.item_eta ?? null,
+      orderEta: t.order_eta ?? null,
+    });
+  }
+
   return sendOrderEmail(emails, {
     isNewOrder,
     recipientType,
@@ -303,7 +347,7 @@ async function sendTrackingEmail({
     refId: trackingId,
     orderId: t.rgl_booking_number || "—",
     route: `${t.pol_name || "—"} → ${t.pod_name || "—"}`,
-    etaFormatted: t.eta ? formatDate(t.eta) : "",
+    etaFormatted,
     trackLink: buildTrackLink(trackingId),
   });
 }

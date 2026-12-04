@@ -10,7 +10,12 @@ import {
 } from "../zoho-invoices/zoho-invoice.controller.js";
 import { renderReportHtml } from "../../services/reportTemplate.js";
 import { renderReportPdf } from "../../services/reportPdf.js";
-import { rfdSpec, collectionsSpec } from "../../services/reportSpecs.js";
+import {
+  rfdSpec,
+  collectionsSpec,
+  collectedSpec,
+  dueSpec,
+} from "../../services/reportSpecs.js";
 import {
   sendReportEmail,
   getReportRecipients,
@@ -26,12 +31,42 @@ export const REPORTS = {
     generate: generateCollectionsReport,
     toSpec: collectionsSpec,
   },
+  collected: {
+    tag: "COLLECTED-REPORT",
+    generate: (now, o = {}) =>
+      generateCollectionsReport(now, { ...o, view: "collected" }),
+    toSpec: collectedSpec,
+  },
+  due: {
+    tag: "DUE-REPORT",
+    generate: (now, o = {}) =>
+      generateCollectionsReport(now, { ...o, view: "due" }),
+    toSpec: dueSpec,
+  },
 };
+
+// Dubai gets the two original reports only (Karachi: Outstanding only)
+const DUBAI_KEYS = ["rfd", "collections"];
 
 const opts = () => ({
   warehouseLabel: process.env.RFD_REPORT_WAREHOUSE_LABEL || "Dubai warehouse",
 });
 
+/**
+ * Brings the stored Zoho invoices up to date before a report is built, but
+ * only for the orders the reports will list, using the same per-order Zoho
+ * lookup as the Finance page (custom field "Order Number": the form number,
+ * including part letters such as 1234A / 1234B). The whole Zoho invoice list is
+ * never downloaded.
+ *
+ * To keep API usage low an order is only checked when it can still change:
+ *   - it has no stored invoice yet, or
+ *   - one of its stored invoices is a draft or has a balance due.
+ * Fully paid orders are skipped. An order checked in the last
+ * REPORT_SYNC_TTL_MIN minutes (default 30) is not checked again.
+ * A time budget stops the sync early; the report then uses what is stored.
+ */
+// how far back released orders are still checked for a balance due (days)
 const DUE_LOOKBACK_DAYS = Math.max(
   1,
   Number(process.env.REPORT_DUE_LOOKBACK_DAYS) || 365,
@@ -87,12 +122,14 @@ const SYNC_FORMS_SQL = `
    WHERE k.k <> ''`;
 
 export const syncInvoicesBeforeReport = async ({ budgetMs = 60_000 } = {}) => {
+  // concurrent callers (e.g. the Dubai e-mail) share one run
   if (syncRun) return syncRun;
   syncRun = (async () => {
     const t0 = Date.now();
     const stats = { checked: 0, updated: 0, skipped: 0, failed: 0, left: 0 };
     try {
       const { rows } = await pool.query(SYNC_FORMS_SQL, [DUE_LOOKBACK_DAYS]);
+      // orders that may still change first: open balance, then no invoice yet
       const todo = rows
         .filter((r) => !r.has_invoice || r.open_invoice)
         .filter(
@@ -115,7 +152,7 @@ export const syncInvoicesBeforeReport = async ({ budgetMs = 60_000 } = {}) => {
         } catch (err) {
           stats.failed += 1;
           if (err.response?.status === 429) {
-            stop = true;
+            stop = true; // Zoho rate limit: stop asking
             stats.rateLimited = true;
           }
           logger.error("[REPORT-SYNC] order sync failed", {
@@ -180,6 +217,7 @@ const emailBody = (specs, message) => {
   return { html, text };
 };
 
+// builds the chosen reports now: specs, PDFs and the e-mail body
 const buildReportEmail = async (keys, message, genOpts = {}) => {
   const built = await Promise.all(keys.map((k) => buildSpec(k, genOpts)));
   const pdfs = await Promise.all(built.map((b) => renderReportPdf(b.spec)));
@@ -190,6 +228,11 @@ const buildReportEmail = async (keys, message, genOpts = {}) => {
   return { built, pdfs, body, reportDay: built[0].report.reportDate };
 };
 
+/**
+ * Manual send: builds the chosen reports NOW and stores the e-mail together
+ * with the finished PDFs/HTML. Sending later (even days later) sends exactly
+ * this snapshot, never a fresh report.
+ */
 export const enqueueReportEmail = async ({
   keys,
   to,
@@ -252,7 +295,9 @@ export const enqueueReportEmail = async ({
   }
 };
 
+/** Sends a queued e-mail from its stored snapshot. */
 export const sendQueuedReportEmail = async (id) => {
+  // claim it so a double click / second instance cannot send twice
   const { rows: claimed } = await pool.query(
     `UPDATE report_email_queue
         SET status = 'processing', claimed_at = NOW(), attempts = attempts + 1
@@ -321,9 +366,14 @@ export const sendQueuedReportEmail = async (id) => {
   }
 };
 
+/**
+ * What node-cron runs: builds both reports and sends them straight away to
+ * RFD_REPORT_RECIPIENTS (cc: RFD_REPORT_CC). No queue involved.
+ */
 let dailyRunning = false;
 
 export const runDailyReportEmail = async () => {
+  // never run two at once (a slow run must not be overlapped by the next tick)
   if (dailyRunning) {
     logger.warn("[REPORT-CRON] previous run still in progress, skipped");
     return;
@@ -364,6 +414,8 @@ const runDailyReportEmailOnce = async () => {
   });
   logger.info("[REPORT-CRON] daily email sent", { reportDay, to, cc });
 
+  // extra person: only when a Dubai consignment is in either report, and
+  // only the Dubai rows. A failure here never affects the main email.
   await (async () => {
     try {
       const dubaiTo = getReportDubaiRecipients();
@@ -378,7 +430,7 @@ const runDailyReportEmailOnce = async () => {
 
       logger.info("[REPORT-CRON] building Dubai email", { to: dubaiTo });
       const d = await buildReportEmail(
-        Object.keys(REPORTS),
+        DUBAI_KEYS,
         "Please find attached the daily management reports for Dubai consignments.",
         { dubaiOnly: true },
       );
@@ -408,6 +460,8 @@ const runDailyReportEmailOnce = async () => {
     }
   })();
 
+  // extra person: only when a Karachi-origin consignment is in either report, and
+  // only the Karachi rows. A failure here never affects the main email.
   await (async () => {
     try {
       const karachiTo = getReportKarachiRecipients();

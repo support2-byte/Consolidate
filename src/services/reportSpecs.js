@@ -200,7 +200,7 @@ export const collectionsSpec = (
     { label: "Kgs", align: "num", w: 44 },
     { label: "RFD Date /\nDays", w: 64 },
     { label: "Billable\nStorage Days", align: "center", w: 62 },
-    { label: "Release Date & Time /\nMethod & Status", w: 94 },
+    { label: "Collection Date & Time /\nMethod & Status", w: 94 },
     { label: "Total\n(AED)", align: "num", w: 66 },
     { label: "Collected FCY /\nPayment Method", align: "num", w: 88 },
     { label: "Collected\n(AED)", align: "num", w: 58 },
@@ -265,3 +265,31 @@ export const collectionsSpec = (
   subject: `Daily Warehouse Delivery & Collection Report - ${fmtStamp(report.generatedAt).split(" · ")[0]} (${plural(report.tiles.orders, "order", "orders")}, AED ${money(report.tiles.collectedAed)})`,
   fileName: `Delivery-Collection-${report.reportDate}.pdf`,
 });
+
+// the two split versions of the Delivery & Collection report
+const collectionsVariant = (report, o, v) => {
+  const base = collectionsSpec(report, o);
+  const day = fmtStamp(report.generatedAt).split(" · ")[0];
+  const n = plural(report.tiles.orders, "order", "orders");
+  return { ...base, ...v(base, day, n) };
+};
+
+export const collectedSpec = (report, o) =>
+  collectionsVariant(report, o, (base, day, n) => ({
+    kind: "collected",
+    title: "Daily Warehouse Collected Report",
+    subtitle: `Collections created today · ${String(fmtDay(report.reportDate)).replace(/ /g, "-")}`,
+    emptyText: "No collection was created today.",
+    subject: `Daily Warehouse Collected Report - ${day} (${n}, AED ${money(report.tiles.collectedAed)})`,
+    fileName: `Collected-${report.reportDate}.pdf`,
+  }));
+
+export const dueSpec = (report, o) =>
+  collectionsVariant(report, o, (base, day, n) => ({
+    kind: "due",
+    title: "Daily Warehouse Due Collection Report",
+    subtitle: `Collected orders with a balance still to collect from the client · ${String(fmtDay(report.reportDate)).replace(/ /g, "-")}`,
+    emptyText: "No collected order has a balance due.",
+    subject: `Daily Warehouse Due Collection Report - ${day} (${n}, AED ${money(report.rows.reduce((s, x) => s + (x.balanceAed || 0), 0))} due)`,
+    fileName: `Due-Collection-${report.reportDate}.pdf`,
+  }));
