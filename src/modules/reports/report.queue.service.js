@@ -10,12 +10,7 @@ import {
 } from "../zoho-invoices/zoho-invoice.controller.js";
 import { renderReportHtml } from "../../services/reportTemplate.js";
 import { renderReportPdf } from "../../services/reportPdf.js";
-import {
-  rfdSpec,
-  collectionsSpec,
-  collectedSpec,
-  dueSpec,
-} from "../../services/reportSpecs.js";
+import { rfdSpec, collectedSpec, dueSpec } from "../../services/reportSpecs.js";
 import {
   sendReportEmail,
   getReportRecipients,
@@ -26,11 +21,6 @@ import {
 
 export const REPORTS = {
   rfd: { tag: "RFD-REPORT", generate: generateRfdReport, toSpec: rfdSpec },
-  collections: {
-    tag: "COLLECTIONS-REPORT",
-    generate: generateCollectionsReport,
-    toSpec: collectionsSpec,
-  },
   collected: {
     tag: "COLLECTED-REPORT",
     generate: (now, o = {}) =>
@@ -45,8 +35,8 @@ export const REPORTS = {
   },
 };
 
-// Dubai gets the two original reports only (Karachi: Outstanding only)
-const DUBAI_KEYS = ["rfd", "collections"];
+// Dubai gets the same three reports (Dubai rows only); Karachi: Outstanding only
+const DUBAI_KEYS = ["rfd", "collected", "due"];
 
 const opts = () => ({
   warehouseLabel: process.env.RFD_REPORT_WAREHOUSE_LABEL || "Dubai warehouse",

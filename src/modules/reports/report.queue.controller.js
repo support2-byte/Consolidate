@@ -5,8 +5,8 @@ import { sendQueuedReportEmail } from "./report.queue.service.js";
 const LABELS = {
   rfd: "Warehouse Outstanding",
   collections: "Delivery & Collection",
-  collected: "Collected",
-  due: "Due Collection",
+  collected: "Daily Collection",
+  due: "Collection with Due Payments",
 };
 
 // GET /api/notifications/report-emails
