@@ -348,6 +348,7 @@ export const buildCollectionsReport = ({
   assigns,
   invoices,
   now = new Date(),
+  view = "all",
 }) => {
   const today = ymd(now);
 
@@ -480,7 +481,7 @@ export const buildCollectionsReport = ({
     }
   }
 
-  const rows = entries.flatMap(({ c, glist }) => {
+  let rows = entries.flatMap(({ c, glist }) => {
     return glist.map((g) => {
       const rfd = g.rfdDates.length ? [...g.rfdDates].sort().pop() : null;
       const days = rfd
@@ -526,6 +527,7 @@ export const buildCollectionsReport = ({
         days,
         billableDays: billable,
         carried: !!c.carried,
+        collectedToday: ymd(c.createdAt) === today,
         releaseDate: ymd(c.createdAt),
         releaseTime: timeOf(c.createdAt),
         method: c.method || "-",
@@ -541,6 +543,11 @@ export const buildCollectionsReport = ({
       };
     });
   });
+
+  // split views: "collected" = collections created today, "due" = rows that
+  // still have a balance to collect (today's and carried-over)
+  if (view === "collected") rows = rows.filter((r) => r.collectedToday);
+  else if (view === "due") rows = rows.filter((r) => r.balanceAed > 0);
 
   const fcyTotals = new Map();
   let directAed = 0;
