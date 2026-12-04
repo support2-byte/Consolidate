@@ -25,7 +25,7 @@ const RGSL_OFFICES = `
   <tr>
     <td valign="top" style="padding:0 8px 0 0;">
       <strong style="color:#334155;">Karachi Office</strong><br>
-      Royal Gulf Shipping Pakistan<br>Clifton Block 5, Karachi, Pakistan
+      Royal Gulf Shipping Pakistan<br>Office No.603, 6th Floor, Falak Corporate City,<br>I.I Chundrigar Rd, Seari Quarters, Karachi, 74000
     </td>
     <td valign="top" style="padding:0 0 0 8px;">
       <strong style="color:#334155;">Shenzhen Office</strong><br>
@@ -40,7 +40,7 @@ const BRANDS = {
     logoBg: "#ffffff",
     name: "Royal Gulf Shipping &amp; Logistics LLC",
     tagline: "Dubai &bull; London &bull; Karachi &bull; Shenzhen",
-    accent: "#F26B1D", // orange
+    accent: "#F26B1D",
     green: "#1E9E4A",
     services: [
       ["International Freight Forwarding", "Sea, Air &amp; Land"],
