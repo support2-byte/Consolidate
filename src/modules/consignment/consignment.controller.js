@@ -604,6 +604,13 @@ export async function getConsignmentById(req, res) {
         consignment.shipping_line =
           slRows[0]?.name || consignment.shipping_line;
       }
+      if (consignment.vessel) {
+        const { rows: vRows } = await client.query(
+          "SELECT name FROM vessels WHERE id = $1",
+          [consignment.vessel],
+        );
+        consignment.vessel_name = vRows[0]?.name || null;
+      }
 
       if (mostAdvancedReceiverStatus && enableAutoSync) {
         const suggested = Object.entries(CONSIGNMENT_TO_STATUS_MAP || {}).find(
