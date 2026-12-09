@@ -252,14 +252,17 @@ export const createKycForm = async (req, res) => {
     ]);
     newForm.signatureUrl = signatureFile.path;
 
-    const attachmentInserts = [passportFile, emiratesFile].map((file) =>
-      pool.query(
-        `INSERT INTO kyc_form_attachments (form_id, url, created_at) VALUES ($1,$2,NOW()) RETURNING url`,
-        [newForm.id, file.path],
-      ),
-    );
-    const attachResults = await Promise.all(attachmentInserts);
-    const attachments = attachResults.map((r) => r.rows[0].url);
+    const attachments = [];
+    for (const item of [
+      { file: passportFile, type: "passport" },
+      { file: emiratesFile, type: "emirates_id" },
+    ]) {
+      const result = await pool.query(
+        `INSERT INTO kyc_form_attachments (form_id, url, doc_type, created_at) VALUES ($1,$2,$3,NOW()) RETURNING url`,
+        [newForm.id, item.file.path, item.type],
+      );
+      attachments.push(result.rows[0].url);
+    }
 
     logger.info("KYC form attachments uploaded", {
       formId: newForm.id,

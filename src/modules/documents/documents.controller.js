@@ -741,7 +741,7 @@ export const listSigningRequests = async (req, res) => {
                       WHEN p.reused_from_party_id IS NOT NULL THEN 'previous'
                       WHEN p.id_number IS NOT NULL OR p.trade_license_number IS NOT NULL THEN 'submitted' END,
                     'kycFormId', p.kyc_form_id,
-                    'kycAttachments', (SELECT COALESCE(json_agg(json_build_object('id', ka.id, 'url', ka.url) ORDER BY ka.id), '[]'::json)
+                    'kycAttachments', (SELECT COALESCE(json_agg(json_build_object('id', ka.id, 'url', ka.url, 'docType', ka.doc_type) ORDER BY ka.id), '[]'::json)
                                        FROM kyc_form_attachments ka WHERE ka.form_id = p.kyc_form_id),
                     'kycCustomerRef', kf.customer_ref,
                     'tradeLicenseNumber', COALESCE(p.trade_license_number, NULLIF(kf.trade_license, '')),
@@ -1760,7 +1760,7 @@ const overviewPartySql = (role) => {
                    'submittedAt', COALESCE(sp.submitted_at, x.booking_submitted_at),
                    'viaKyc', sp.kyc_form_id IS NOT NULL,
                    'kycFormId', sp.kyc_form_id,
-                   'kycAttachments', (SELECT COALESCE(json_agg(json_build_object('id', ka.id, 'url', ka.url) ORDER BY ka.id), '[]'::json)
+                   'kycAttachments', (SELECT COALESCE(json_agg(json_build_object('id', ka.id, 'url', ka.url, 'docType', ka.doc_type) ORDER BY ka.id), '[]'::json)
                                        FROM kyc_form_attachments ka WHERE ka.form_id = sp.kyc_form_id),
                    'kycCustomerRef', kf.customer_ref,
                    'evidenceSource', CASE
