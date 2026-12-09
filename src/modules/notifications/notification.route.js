@@ -143,7 +143,6 @@ router.get("/signing-emails/:id", requireAuth, getSigningEmail);
 router.post("/signing-emails/:id/resend", requireAuth, resendSigningEmail);
 router.delete("/signing-emails/:id/delete", requireAuth, deleteSigningEmail);
 
-// Report emails (admin only: they contain invoice amounts)
 router.get("/report-emails", requireAuth, adminOnly, getReportEmails);
 router.get("/report-emails/:id", requireAuth, adminOnly, getReportEmail);
 router.get(
