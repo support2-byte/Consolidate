@@ -5,6 +5,12 @@ import { sendKycFormEmail } from "../../services/sendKycEmail.js";
 
 const KYC_FORM_BASE_URL = process.env.FORM_BASE_URL || "http://localhost:5174";
 
+const COMPANY_SLUG_TO_PATH = {
+  RGSL: "rgsl",
+  MF: "messiah-freight",
+  CAS: "cas",
+};
+
 const generateFormSeed = () => {
   return crypto.randomInt(0, 1_000_000_000_000).toString().padStart(12, "0");
 };
@@ -69,8 +75,9 @@ export const getKycEmailStatus = async (req, res) => {
   try {
     const result = await pool.query(
       `SELECT customer_id,
-              COUNT(*) AS send_count,
-              MAX(created_at) AS last_sent_at,
+              COUNT(*) FILTER (WHERE status = 'sent') AS send_count,
+              COUNT(*) AS queued_count,
+              MAX(sent_at) AS last_sent_at,
               (ARRAY_AGG(status ORDER BY created_at DESC))[1] AS last_status
          FROM public.kyc_email_queue
         GROUP BY customer_id`,
@@ -80,6 +87,7 @@ export const getKycEmailStatus = async (req, res) => {
     result.rows.forEach((row) => {
       statusMap[row.customer_id] = {
         sendCount: Number(row.send_count),
+        queuedCount: Number(row.queued_count),
         lastSentAt: row.last_sent_at,
         lastStatus: row.last_status,
       };

@@ -1,6 +1,6 @@
 import pool from "../../db/pool.js";
 import logger from "../../services/logger.js";
-import { sendStaleItemsEmail } from "./etaMonitor.email.js";
+import { sendEtaReachedEmail } from "./etaMonitor.email.js";
 
 export const MAX_GRACE = 2;
 export const FINAL_STATUSES = ["Shipment Delivered", "Rejected", "Cancelled"];
@@ -8,6 +8,14 @@ export const FINAL_STATUSES = ["Shipment Delivered", "Rejected", "Cancelled"];
 export const IDLE_SQL = `(CURRENT_DATE - GREATEST(m.status_since, COALESCE(m.last_grace_at, m.status_since))::date)`;
 
 export const CHECK_AFTER_SQL = `eta_check_after(m.order_item_id)`;
+
+const FINAL_LIST_SQL = FINAL_STATUSES.map(
+  (s) => `'${s.replace(/'/g, "''")}'`,
+).join(", ");
+
+export const ETA_REACHED_SQL = `(m.status_snapshot NOT IN (${FINAL_LIST_SQL})
+  AND eta_latest(m.order_item_id)::date <= CURRENT_DATE
+  AND (m.is_delayed = true OR ${IDLE_SQL} >= ${CHECK_AFTER_SQL}))`;
 
 const runChecks = async () => {
   const client = await pool.connect();
@@ -44,29 +52,6 @@ const runChecks = async () => {
              'Status changed. Grace counter reset.'
       FROM changed`);
 
-    const auto = await client.query(
-      `
-      WITH due AS (
-        SELECT m.order_item_id, m.status_snapshot AS status
-        FROM eta_monitor m
-        WHERE m.is_delayed = false
-          AND m.grace_used >= $1::int
-          AND m.status_snapshot <> ALL($2::text[])
-          AND ${IDLE_SQL} >= ${CHECK_AFTER_SQL}
-      ), upd AS (
-        UPDATE eta_monitor m SET is_delayed = true, delayed_at = now(), delayed_reason = 'auto'
-        FROM due WHERE m.order_item_id = due.order_item_id RETURNING 1
-      ), closed AS (
-        UPDATE eta_notifications n SET state = 'auto_delayed', resolved_at = now()
-        FROM due WHERE n.order_item_id = due.order_item_id AND n.state = 'pending' RETURNING 1
-      )
-      INSERT INTO eta_monitor_log (order_item_id, action, status, grace_used, eta, note)
-      SELECT order_item_id, 'auto_delayed', status, $1::int, eta_latest(order_item_id),
-             'No status change after ' || $1::int || ' grace extensions. Auto-marked Delayed.'
-      FROM due`,
-      [MAX_GRACE, FINAL_STATUSES],
-    );
-
     const notified = await client.query(
       `
       WITH due AS (
@@ -74,8 +59,7 @@ const runChecks = async () => {
                ${IDLE_SQL} AS idle_days, ${CHECK_AFTER_SQL} AS check_after
         FROM eta_monitor m
         WHERE m.is_delayed = false
-          AND m.grace_used < $1::int
-          AND m.status_snapshot <> ALL($2::text[])
+          AND m.status_snapshot <> ALL($1::text[])
           AND ${IDLE_SQL} >= ${CHECK_AFTER_SQL}
       ), ins AS (
         INSERT INTO eta_notifications (order_item_id, status, idle_days)
@@ -90,13 +74,12 @@ const runChecks = async () => {
              'Idle ' || ins.idle_days || ' days in "' || ins.status || '" (check point: '
                || due.check_after || ' days). Admin notified.'
       FROM ins JOIN due ON due.order_item_id = ins.order_item_id`,
-      [MAX_GRACE, FINAL_STATUSES],
+      [FINAL_STATUSES],
     );
 
     await client.query("COMMIT");
     return {
       statusChanges: reset.rowCount,
-      autoDelayed: auto.rowCount,
       notified: notified.rowCount,
     };
   } catch (err) {
@@ -107,31 +90,29 @@ const runChecks = async () => {
   }
 };
 
-const notifyStaleItems = async () => {
+const notifyEtaReached = async () => {
   try {
     const { rows } = await pool.query(
-      `SELECT n.id, n.status, ${IDLE_SQL} AS idle_days,
-              oi.item_ref, r.receiver_name, o.booking_ref, o.rgl_booking_number,
-              eta_latest(n.order_item_id) AS eta
-       FROM eta_notifications n
-       JOIN eta_monitor m ON m.order_item_id = n.order_item_id
-       JOIN order_items oi ON oi.id = n.order_item_id
+      `SELECT m.order_item_id, m.status_snapshot AS status, r.receiver_name,
+              o.rgl_booking_number, eta_latest(m.order_item_id) AS eta,
+              (CURRENT_DATE - eta_latest(m.order_item_id)::date) AS overdue_days
+       FROM eta_monitor m
+       JOIN order_items oi ON oi.id = m.order_item_id
        JOIN receivers r ON r.id = oi.receiver_id
        JOIN orders o ON o.id = r.order_id
-       WHERE n.state = 'pending' AND m.grace_used < $1::int
-       ORDER BY ${IDLE_SQL} DESC, o.rgl_booking_number, o.booking_ref, oi.item_ref`,
-      [MAX_GRACE],
+       WHERE ${ETA_REACHED_SQL}
+       ORDER BY overdue_days DESC, o.rgl_booking_number, m.order_item_id`,
     );
     if (!rows.length) return { sent: false, count: 0 };
-    return await sendStaleItemsEmail(rows);
+    return await sendEtaReachedEmail(rows);
   } catch (err) {
-    logger.error("ETA stale email failed", { error: err.message });
+    logger.error("ETA reached email failed", { error: err.message });
     return { sent: false, error: err.message };
   }
 };
 
 export const runEtaMonitor = async () => {
   const summary = await runChecks();
-  summary.email = await notifyStaleItems();
+  summary.email = await notifyEtaReached();
   return summary;
 };

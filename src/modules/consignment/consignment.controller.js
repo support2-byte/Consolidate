@@ -2210,7 +2210,7 @@ export async function updateConsignmentEta(req, res) {
 
     return res.json({
       success: true,
-      message: `ETA updated for ${result.affectedContainers} container(s) and ${result.affectedItems} item(s)`,
+      message: `ETA updated for ${result.affectedContainers} container(s) and ${result.affectedItems} item(s)${result.skippedItems ? `. ${result.skippedItems} item(s) skipped (Shipment Delivered or Ready for Delivery)` : ""}`,
       data: result,
     });
   } catch (err) {
