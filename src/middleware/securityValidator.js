@@ -1,4 +1,4 @@
-const MAX_PARAM_LENGTH = 40;
+const MAX_PARAM_LENGTH = 50;
 
 export const validateRequestParams = (req, res, next) => {
   try {

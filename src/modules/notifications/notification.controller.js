@@ -9,6 +9,11 @@ import {
 import { sendInvoiceEmail } from "../../services/sendInvoiceEmail.js";
 import { generateOtp } from "../../services/generateOtp.js";
 import { QUEUES, sendConfirmationById } from "../../services/queueSenders.js";
+import {
+  sendSigningQueueById,
+  settleSigningQueue,
+} from "../../services/signingService.js";
+import { buildSigningEmailHtml } from "../../services/sendSigningEmail.js";
 
 const FORM_BASE_URL = process.env.FORM_BASE_URL || "http://localhost:5174";
 
@@ -473,5 +478,139 @@ export const deleteInvoiceEmailQueue = async (req, res) => {
     return res
       .status(500)
       .json({ success: false, message: "Something went wrong!" });
+  }
+};
+
+export const getSigningEmails = async (req, res) => {
+  try {
+    const { rows } = await pool.query(
+      `SELECT q.id, r.request_no,
+              CASE WHEN r.kind = 'booking' THEN 'Booking confirmation' ELSE 'Undertaking' END AS request_type,
+              COALESCE(o.rgl_booking_number, bc.form_id) AS reference,
+              p.role AS recipient_type, q.recipient_name, q.recipient_email,
+              docs.documents, q.status, q.attempts, q.last_error,
+              q.created_at, q.sent_at, p.submitted_at
+         FROM signing_email_queue q
+         JOIN signing_request_parties p ON p.id = q.party_id
+         JOIN signing_requests r ON r.id = q.request_id
+         LEFT JOIN orders o ON o.id = r.order_id
+         LEFT JOIN booking_confirmations bc ON bc.id = r.booking_form_id
+         LEFT JOIN LATERAL (
+           SELECT string_agg(d.doc_title, ', ' ORDER BY d.id) AS documents
+             FROM signing_request_documents d WHERE d.party_id = p.id
+         ) docs ON true
+        ORDER BY q.created_at DESC, q.id DESC`,
+    );
+    return res.status(200).json({ success: true, notifications: rows });
+  } catch (error) {
+    logger.error("Failed to fetch signing emails", { error: error.message });
+    return res
+      .status(500)
+      .json({ success: false, message: "Something went wrong!" });
+  }
+};
+
+export const getSigningEmail = async (req, res) => {
+  const { id } = req.params;
+  try {
+    const { rows } = await pool.query(
+      `SELECT q.id, p.name, p.role, p.required_fields, p.reused_from_party_id,
+              r.request_no, r.message, r.expires_at,
+              c.company AS company_name, c.logo_url AS company_logo_url,
+              COALESCE(o.rgl_booking_number, bc.form_id) AS reference,
+              COALESCE((
+                SELECT json_agg(d.doc_title ORDER BY d.id)
+                  FROM signing_request_documents d WHERE d.party_id = p.id
+              ), '[]'::json) AS doc_titles
+         FROM signing_email_queue q
+         JOIN signing_request_parties p ON p.id = q.party_id
+         JOIN signing_requests r ON r.id = q.request_id
+         LEFT JOIN companies c ON c.id = r.company_id
+         LEFT JOIN orders o ON o.id = r.order_id
+         LEFT JOIN booking_confirmations bc ON bc.id = r.booking_form_id
+        WHERE q.id = $1`,
+      [id],
+    );
+    if (!rows.length)
+      return res
+        .status(404)
+        .json({ success: false, message: "Queue entry not found" });
+    const n = rows[0];
+    const html = buildSigningEmailHtml({
+      recipientName: n.name,
+      partyRole: n.role,
+      companyName: n.company_name,
+      companyLogo: n.company_logo_url,
+      message: n.message,
+      documents: n.doc_titles,
+      requiredFields: n.required_fields,
+      signLink: "#",
+      otp: "000000",
+      expiresAt: n.expires_at,
+      requestNo: n.request_no,
+      orderNo: n.reference,
+    });
+    return res.json({ success: true, html });
+  } catch (error) {
+    logger.error("Failed to load signing email", { id, error: error.message });
+    return res
+      .status(500)
+      .json({ success: false, message: "Something went wrong!" });
+  }
+};
+
+export const resendSigningEmail = async (req, res) => {
+  const { id } = req.params;
+  try {
+    const result = await sendSigningQueueById(id);
+    const row = await settleSigningQueue(id, result);
+    if (result.skipped) {
+      return res
+        .status(409)
+        .json({ success: false, message: result.message, row });
+    }
+    if (!result.success) {
+      return res.status(500).json({
+        success: false,
+        message: result.error || "Failed to send email",
+        row,
+      });
+    }
+    return res.status(200).json({ success: true, row });
+  } catch (error) {
+    logger.error("Failed to send signing email", { id, error: error.message });
+    return res
+      .status(500)
+      .json({ success: false, message: "Failed to send email" });
+  }
+};
+
+export const deleteSigningEmail = async (req, res) => {
+  const { id } = req.params;
+  try {
+    const { rows } = await pool.query(
+      `SELECT status FROM signing_email_queue WHERE id = $1`,
+      [id],
+    );
+    if (!rows.length)
+      return res
+        .status(404)
+        .json({ success: false, message: "Queue entry not found" });
+    if (String(rows[0].status).toLowerCase() === "sent")
+      return res
+        .status(400)
+        .json({ success: false, message: "Sent emails cannot be deleted." });
+    await pool.query(`DELETE FROM signing_email_queue WHERE id = $1`, [id]);
+    return res
+      .status(200)
+      .json({ success: true, message: "Queue entry deleted" });
+  } catch (error) {
+    logger.error("Failed to delete signing email", {
+      id,
+      error: error.message,
+    });
+    return res
+      .status(500)
+      .json({ success: false, message: "Failed to delete queue entry" });
   }
 };

@@ -28,6 +28,7 @@ import addressRoutes from "./modules/address/address.route.js";
 import zohoInvoiceRoutes from "./modules/zoho-invoices/zoho-invoice.routes.js";
 import etaMonitorRoutes from "./modules/etaMonitoring/etaMonitor.routes.js";
 import rfdReportRoutes from "./modules/reports/report.routes.js";
+import documentRoutes from "./modules/documents/documents.routes.js";
 
 import { validateRequestParams } from "./middleware/securityValidator.js";
 
@@ -194,6 +195,7 @@ app.use("/api/address", addressRoutes);
 app.use("/api/zoho-invoice", zohoInvoiceRoutes);
 app.use("/api/eta-monitor", etaMonitorRoutes);
 app.use("/api/reports", rfdReportRoutes);
+app.use("/api/signing", documentRoutes);
 
 // ==========================================
 // MOBILE APP ROUTES

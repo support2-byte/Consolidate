@@ -1,8 +1,8 @@
 import { transporter } from "../../middleware/nodeMailer.js";
 import logger from "../../services/logger.js";
 import {
-  buildEtaStaleEmailHtml,
-  groupStaleItems,
+  buildEtaReachedEmailHtml,
+  groupEtaReachedItems,
 } from "./etaMonitor.email.template.js";
 
 const getRecipients = () =>
@@ -11,15 +11,15 @@ const getRecipients = () =>
     .map((e) => e.trim())
     .filter(Boolean);
 
-export const sendStaleItemsEmail = async (allItems) => {
+export const sendEtaReachedEmail = async (allItems) => {
   const recipients = getRecipients();
   if (!recipients.length) {
-    logger.warn("ETA stale email skipped: ETA_NOTIFICATION_EMAILS is empty");
+    logger.warn("ETA reached email skipped: ETA_NOTIFICATION_EMAILS is empty");
     return { sent: false, count: allItems.length };
   }
 
-  const orderCount = groupStaleItems(allItems).length;
-  const html = buildEtaStaleEmailHtml({
+  const orderCount = groupEtaReachedItems(allItems).length;
+  const html = buildEtaReachedEmailHtml({
     items: allItems,
     adminUrl: process.env.ETA_ADMIN_PAGE_URL || "",
   });
@@ -27,11 +27,11 @@ export const sendStaleItemsEmail = async (allItems) => {
   await transporter.sendMail({
     from: process.env.GMAIL_FROM_ADDRESS || process.env.GMAIL_USER,
     to: recipients,
-    subject: `ETA Monitoring: ${allItems.length} stale item${allItems.length > 1 ? "s" : ""} across ${orderCount} order${orderCount > 1 ? "s" : ""}`,
+    subject: `ETA Monitoring: ${allItems.length} item${allItems.length > 1 ? "s" : ""} reached ETA across ${orderCount} order${orderCount > 1 ? "s" : ""}`,
     html,
   });
 
-  logger.info("ETA stale email sent", {
+  logger.info("ETA reached email sent", {
     recipients: recipients.length,
     items: allItems.length,
   });

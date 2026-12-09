@@ -9,6 +9,10 @@ const LEVEL_COLUMN = {
 const ASSIGN_COLUMN = { consignment: "consignment_id", container: "cid" };
 
 export const ETA_MAX_DAYS = 30;
+export const ETA_PROTECTED_STATUSES = [
+  "Shipment Delivered",
+  "Ready for Delivery",
+];
 const LOCKED_STATUSES = ["Delivered", "Shipment Delivered", "Cancelled"];
 
 export const isStatusLocked = (status) =>
@@ -232,6 +236,23 @@ export async function countDeliveredSlots(db, assigned) {
     [assigned.map((a) => a.detail_id), assigned.map((a) => a.cid), DELIVERED],
   );
   return r.rows[0];
+}
+
+export async function getSlotStatuses(db, assigned) {
+  const r = await db.query(
+    `SELECT u.detail_id, u.cid, lt.status
+       FROM unnest($1::int[], $2::int[]) AS u(detail_id, cid)
+       JOIN order_items oi ON oi.id = u.detail_id
+       LEFT JOIN LATERAL (
+         SELECT t.status FROM order_tracking t
+          WHERE t.order_id = oi.order_id AND t.item_ref = oi.item_ref
+            AND (t.container_id = u.cid OR t.container_id IS NULL)
+          ORDER BY (t.container_id IS NOT NULL) DESC, t.created_time DESC, t.id DESC
+          LIMIT 1
+       ) lt ON TRUE`,
+    [assigned.map((a) => a.detail_id), assigned.map((a) => a.cid)],
+  );
+  return r.rows;
 }
 
 export async function rollupDelivered(client, itemIds) {
@@ -698,18 +719,22 @@ export async function applyConsignmentStatus(
   return updatedItems;
 }
 
-export async function applyItemEta(client, { itemIds, cids = null, eta }) {
+export async function applyItemEta(
+  client,
+  { itemIds, cids = null, eta, skipStatuses = [] },
+) {
   const ids = [...new Set((itemIds || []).filter(Boolean))];
   if (!ids.length || !eta) return [];
   const cidList = cids?.length ? cids.map(Number) : null;
+  const skipList = (skipStatuses || []).map(String);
 
   const LATEST = `WITH ${SLOTS_CTE},
     latest AS (
-      SELECT DISTINCT lt.id, lt.container_id, sl.cid
+      SELECT DISTINCT lt.id, lt.container_id, sl.cid, sl.item_id
         FROM slots sl
         JOIN order_items oi ON oi.id = sl.item_id
         JOIN LATERAL (
-          SELECT t.id, t.container_id
+          SELECT t.id, t.container_id, t.status
             FROM order_tracking t
            WHERE t.order_id = oi.order_id AND t.item_ref = oi.item_ref
              AND (t.container_id = sl.cid OR t.container_id IS NULL)
@@ -717,6 +742,7 @@ export async function applyItemEta(client, { itemIds, cids = null, eta }) {
            LIMIT 1
         ) lt ON TRUE
        WHERE sl.cid IS NOT NULL
+         AND COALESCE(lt.status, '') <> ALL($3::text[])
     )`;
 
   await client.query(
@@ -727,31 +753,57 @@ export async function applyItemEta(client, { itemIds, cids = null, eta }) {
        to_jsonb(t) || jsonb_build_object(
          'id', nextval(pg_get_serial_sequence('order_tracking','id')),
          'container_id', l.cid,
-         'eta', $3::date::text,
+         'eta', $4::date::text,
          'created_time', now()
        )
      )).*
        FROM latest l
        JOIN order_tracking t ON t.id = l.id
       WHERE l.container_id IS NULL
-        AND (t.eta IS NULL OR t.eta::date < $3::date)`,
-    [ids, cidList, eta],
+        AND (t.eta IS NULL OR t.eta::date < $4::date)`,
+    [ids, cidList, skipList, eta],
   );
 
   await client.query(
     `${LATEST}
      UPDATE order_tracking ot
-        SET eta = $3::date
+        SET eta = $4::date
        FROM latest l
       WHERE ot.id = l.id AND l.container_id IS NOT NULL
-        AND (ot.eta IS NULL OR ot.eta::date < $3::date)`,
-    [ids, cidList, eta],
+        AND (ot.eta IS NULL OR ot.eta::date < $4::date)`,
+    [ids, cidList, skipList, eta],
   );
 
-  const items = await client.query(
-    `SELECT id, order_id, receiver_id FROM order_items WHERE id = ANY($1::int[])`,
-    [ids],
+  await client.query(
+    `${LATEST}
+     UPDATE order_tracking ot
+        SET eta = $4::date
+       FROM (
+         SELECT DISTINCT ON (oi.id) oi.id AS item_id, oi.order_id, t.id AS tid
+           FROM order_items oi
+           JOIN order_tracking t
+             ON t.receiver_id = oi.receiver_id AND t.item_ref = oi.item_ref
+          WHERE oi.id IN (SELECT item_id FROM latest)
+          ORDER BY oi.id, t.id DESC
+       ) x
+      WHERE ot.id = x.tid
+        AND ot.order_id = x.order_id
+        AND (ot.eta IS NULL OR ot.eta::date < $4::date)`,
+    [ids, cidList, skipList, eta],
   );
+
+  const items = skipList.length
+    ? await client.query(
+        `${LATEST}
+         SELECT oi.id, oi.order_id, oi.receiver_id
+           FROM order_items oi
+          WHERE oi.id IN (SELECT item_id FROM latest)`,
+        [ids, cidList, skipList],
+      )
+    : await client.query(
+        `SELECT id, order_id, receiver_id FROM order_items WHERE id = ANY($1::int[])`,
+        [ids],
+      );
   await syncParentEta(client, items.rows, eta);
   return items.rows;
 }
@@ -808,7 +860,19 @@ export async function applyConsignmentEta(
   }
 
   const assigned = await getAssignedItems(client, "consignment", consignmentId);
-  const cids = [...new Set(assigned.map((a) => a.cid).filter(Boolean))];
+  const slots = await getSlotStatuses(client, assigned);
+  const isProtected = (slot) => ETA_PROTECTED_STATUSES.includes(slot.status);
+  const openSlots = slots.filter((slot) => !isProtected(slot));
+  const cids = [...new Set(openSlots.map((slot) => slot.cid).filter(Boolean))];
+  const openItemIds = [...new Set(openSlots.map((slot) => slot.detail_id))];
+  const skippedItems = new Set(
+    slots
+      .filter(
+        (slot) => isProtected(slot) && !openItemIds.includes(slot.detail_id),
+      )
+      .map((slot) => slot.detail_id),
+  ).size;
+
   if (cids.length) {
     await client.query(
       `UPDATE container_master SET eta = $2::date
@@ -816,14 +880,18 @@ export async function applyConsignmentEta(
       [cids, eta],
     );
   }
-  await applyItemEta(client, {
-    itemIds: assigned.map((a) => a.detail_id),
-    cids,
-    eta,
-  });
+  if (openItemIds.length) {
+    await applyItemEta(client, {
+      itemIds: openItemIds,
+      cids: [...new Set(assigned.map((a) => a.cid).filter(Boolean))],
+      eta,
+      skipStatuses: ETA_PROTECTED_STATUSES,
+    });
+  }
   return {
     eta,
     affectedContainers: cids.length,
-    affectedItems: new Set(assigned.map((a) => a.detail_id)).size,
+    affectedItems: openItemIds.length,
+    skippedItems,
   };
 }

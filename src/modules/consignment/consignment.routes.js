@@ -15,6 +15,7 @@ import {
   getEditAccessUsers,
   setConsignmentEditAccess,
   setConsignmentEditAccessBulk,
+  updateConsignmentEta,
 } from "../consignment/consignment.controller.js";
 import { requireAuth, requireRole } from "../auth/auth.middleware.js";
 import { consignmentUpload } from "../../middleware/upload.js";
@@ -194,6 +195,8 @@ router.put("/:id", requireAuth, updateConsignment);
  *         description: Consignment not found
  */
 router.patch("/:id", requireAuth, updateConsignment);
+
+router.put("/:id/eta", requireAuth, updateConsignmentEta);
 
 /**
  * @swagger

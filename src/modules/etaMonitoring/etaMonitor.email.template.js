@@ -18,20 +18,19 @@ const fmtDate = (v) => {
   return `${p(d.getDate())}/${p(d.getMonth() + 1)}/${d.getFullYear()}`;
 };
 
-const idleColor = (days) => (Number(days) >= 7 ? "#c62828" : "#c2410c");
+const overdueColor = (days) => (Number(days) >= 7 ? "#c62828" : "#c2410c");
 
 const plural = (n, word) => `${n} ${word}${n === 1 ? "" : "s"}`;
 
-export const groupStaleItems = (items) => {
+export const groupEtaReachedItems = (items) => {
   const groups = new Map();
   items.forEach((it) => {
-    const key = `${it.rgl_booking_number || ""}|${it.booking_ref || ""}`;
+    const key = `${it.rgl_booking_number || ""}`;
     if (!groups.has(key)) {
       groups.set(key, {
         formNo: it.rgl_booking_number,
-        bookingRef: it.booking_ref,
         receiver: it.receiver_name,
-        maxIdle: Number(it.idle_days) || 0,
+        maxOverdue: Number(it.overdue_days) || 0,
         items: [],
       });
     }
@@ -46,17 +45,17 @@ const th = (label, width) =>
 const renderOrder = (g) => {
   const shown = g.items.slice(0, MAX_ITEMS_PER_ORDER);
   const moreItems = g.items.length - shown.length;
+  const cell =
+    "background:#fff8f1;border-bottom:1px dashed #f0d9c2;padding:9px 12px;font-size:13px;";
 
   const itemRows = shown
     .map(
       (it, i) => `
       <tr>
-        <td width="40%" style="background:#fff8f1;border-left:4px solid ${ORANGE};border-bottom:1px dashed #f0d9c2;padding:9px 12px;font-size:13px;color:#0f172a;word-break:break-all;">
-          <span style="color:#94a3b8;font-size:11px;">${i + 1}.</span> ${esc(it.item_ref)}
-        </td>
-        <td width="28%" style="background:#fff8f1;border-bottom:1px dashed #f0d9c2;padding:9px 12px;font-size:13px;color:#334155;">${esc(it.status)}</td>
-        <td width="14%" style="background:#fff8f1;border-bottom:1px dashed #f0d9c2;padding:9px 12px;font-size:13px;font-weight:700;color:${idleColor(it.idle_days)};white-space:nowrap;">${esc(it.idle_days)}d</td>
-        <td width="18%" style="background:#fff8f1;border-bottom:1px dashed #f0d9c2;padding:9px 12px;font-size:13px;color:#334155;white-space:nowrap;">${fmtDate(it.eta)}</td>
+        <td width="16%" style="${cell}border-left:4px solid ${ORANGE};color:#94a3b8;">Item ${i + 1}</td>
+        <td width="36%" style="${cell}color:#334155;">${esc(it.status)}</td>
+        <td width="24%" style="${cell}color:#334155;white-space:nowrap;">${fmtDate(it.eta)}</td>
+        <td width="24%" style="${cell}font-weight:700;color:${overdueColor(it.overdue_days)};white-space:nowrap;">${esc(it.overdue_days)}d</td>
       </tr>`,
     )
     .join("");
@@ -73,21 +72,19 @@ const renderOrder = (g) => {
   <table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="border-collapse:collapse;border:1px solid #cfe5e3;margin-bottom:16px;">
     <tr>
       <td colspan="2" style="background:#d9eeec;border-left:4px solid ${TEAL};padding:12px;">
-        <div style="font-size:15px;font-weight:700;color:${TEAL};">${esc(g.formNo)}
-          <span style="font-weight:400;color:#475569;font-size:13px;">&nbsp;·&nbsp; ${esc(g.bookingRef)}</span>
-        </div>
+        <div style="font-size:15px;font-weight:700;color:${TEAL};">${esc(g.formNo)}</div>
         <div style="font-size:13px;color:#0f172a;margin-top:3px;">${esc(g.receiver)}</div>
       </td>
       <td colspan="2" align="right" style="background:#d9eeec;padding:12px;white-space:nowrap;">
         <span style="display:inline-block;background:${ORANGE};color:#ffffff;font-size:12px;font-weight:700;padding:3px 10px;border-radius:12px;">${plural(g.items.length, "item")}</span>
-        <div style="font-size:12px;color:#475569;margin-top:6px;">Longest idle: <strong style="color:${idleColor(g.maxIdle)};">${g.maxIdle}d</strong></div>
+        <div style="font-size:12px;color:#475569;margin-top:6px;">Longest overdue: <strong style="color:${overdueColor(g.maxOverdue)};">${g.maxOverdue}d</strong></div>
       </td>
     </tr>
     <tr style="background:#ffe9d2;">
-      <td width="40%" style="background:#ffe9d2;border-left:4px solid ${ORANGE};padding:7px 12px;font-size:11px;font-weight:700;color:#8a4b0f;letter-spacing:0.5px;text-transform:uppercase;">Item Ref</td>
-      ${th("Status", "28%")}
-      ${th("Idle", "14%")}
-      ${th("ETA", "18%")}
+      <td width="16%" style="background:#ffe9d2;border-left:4px solid ${ORANGE};padding:7px 12px;font-size:11px;font-weight:700;color:#8a4b0f;letter-spacing:0.5px;text-transform:uppercase;">Item</td>
+      ${th("Status", "36%")}
+      ${th("ETA", "24%")}
+      ${th("Past ETA", "24%")}
     </tr>
     ${itemRows}
     ${moreRow}
@@ -100,13 +97,13 @@ const stat = (value, label, color) => `
     <div style="font-size:11px;color:#64748b;text-transform:uppercase;letter-spacing:0.5px;margin-top:4px;">${label}</div>
   </td>`;
 
-export const buildEtaStaleEmailHtml = ({ items, adminUrl }) => {
-  const groups = groupStaleItems(items);
+export const buildEtaReachedEmailHtml = ({ items, adminUrl }) => {
+  const groups = groupEtaReachedItems(items);
   const shownGroups = groups.slice(0, MAX_ORDERS);
   const hiddenGroups = groups.slice(MAX_ORDERS);
   const hiddenOrderCount = hiddenGroups.length;
   const hiddenItemCount = hiddenGroups.reduce((s, g) => s + g.items.length, 0);
-  const longestIdle = groups.length ? groups[0].maxIdle : 0;
+  const longestOverdue = groups.length ? groups[0].maxOverdue : 0;
   const today = new Date().toLocaleDateString("en-GB", {
     day: "2-digit",
     month: "short",
@@ -152,15 +149,15 @@ export const buildEtaStaleEmailHtml = ({ items, adminUrl }) => {
   <div class="content">
     <table role="presentation" width="100%" cellpadding="0" cellspacing="8" style="margin:-8px -8px 12px;width:calc(100% + 16px);">
       <tr>
-        ${stat(items.length, "Stale items", "#c2410c")}
+        ${stat(items.length, "ETA reached", "#6a1b9a")}
         ${stat(groups.length, "Orders affected", TEAL)}
-        ${stat(`${longestIdle}d`, "Longest idle", "#c62828")}
+        ${stat(`${longestOverdue}d`, "Longest past ETA", "#c62828")}
       </tr>
     </table>
 
     <p style="margin:0 0 20px;">
-      These items have stayed in one status past their check point and need admin action.
-      Orders with the longest-idle items are listed first. Please add grace days or mark them as Delayed.
+      These items have reached their ETA and are not yet delivered. Orders with the longest-overdue items are listed first.
+      Please inform the concerned staff, and update the ETA in ETA Monitoring if it has changed.
     </p>
 
     ${shownGroups.map(renderOrder).join("")}
@@ -168,8 +165,8 @@ export const buildEtaStaleEmailHtml = ({ items, adminUrl }) => {
     ${
       hiddenOrderCount > 0
         ? `<p style="margin:4px 0 0;font-size:13px;color:#92400e;background:#fff7ed;border:1px solid #ffedd5;border-radius:12px;padding:12px 16px;">
-      Showing the top ${shownGroups.length} orders by idle time.
-      <strong>${plural(hiddenOrderCount, "more order")}</strong> (${plural(hiddenItemCount, "item")}) are pending in Admin Notifications.
+      Showing the top ${shownGroups.length} orders by days past ETA.
+      <strong>${plural(hiddenOrderCount, "more order")}</strong> (${plural(hiddenItemCount, "item")}) have also reached their ETA. See ETA Monitoring.
     </p>`
         : ""
     }
@@ -177,7 +174,7 @@ export const buildEtaStaleEmailHtml = ({ items, adminUrl }) => {
     ${
       adminUrl
         ? `<div style="text-align:center;margin:28px 0 0;">
-      <a href="${esc(adminUrl)}" style="display:inline-block;background:${TEAL};color:#ffffff;text-decoration:none;padding:12px 32px;border-radius:40px;font-weight:600;font-size:15px;">Open Admin Notifications</a>
+      <a href="${esc(adminUrl)}" style="display:inline-block;background:${TEAL};color:#ffffff;text-decoration:none;padding:12px 32px;border-radius:40px;font-weight:600;font-size:15px;">Open ETA Monitoring</a>
     </div>`
         : ""
     }
