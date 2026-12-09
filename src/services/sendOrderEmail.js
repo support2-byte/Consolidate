@@ -245,7 +245,7 @@ async function resolveTarget(trackingId) {
   if (!tid) return null;
 
   const { rows } = await pool.query(
-    `SELECT o.id AS order_id, o.rgl_booking_number, o.status AS order_status,
+    `SELECT o.id AS order_id, o.tracking_id AS order_tracking_id, o.rgl_booking_number, o.status AS order_status,
             oi.id AS item_id, oi.status AS item_status,
             pol.name AS pol_name, pod.name AS pod_name,
             o.eta AS order_eta,
@@ -387,7 +387,7 @@ export async function subscribeToShipment(shipmentData) {
       `INSERT INTO notification_subscriptions (order_id, reference_id, email)
        VALUES ($1, $2, $3)
        ON CONFLICT (order_id, email) DO UPDATE SET updated_at = now()`,
-      [t.order_id, referenceId, email.trim()],
+      [t.order_id, t.order_tracking_id || referenceId, email.trim()],
     );
   } catch (err) {
     logger.error("Failed to save subscription", {
