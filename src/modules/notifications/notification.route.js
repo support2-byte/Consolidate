@@ -10,6 +10,10 @@ import {
   getAllInvoiceEmails,
   resendInvoiceNotification,
   deleteInvoiceEmailQueue,
+  getSigningEmails,
+  getSigningEmail,
+  resendSigningEmail,
+  deleteSigningEmail,
 } from "./notification.controller.js";
 import { requireAuth, requireRole } from "../auth/auth.middleware.js";
 import { getBatchStatus, startBatch, stopBatch } from "./batch.controller.js";
@@ -133,6 +137,11 @@ router.delete(
   requireAuth,
   deleteInvoiceEmailQueue,
 );
+
+router.get("/signing-emails", requireAuth, getSigningEmails);
+router.get("/signing-emails/:id", requireAuth, getSigningEmail);
+router.post("/signing-emails/:id/resend", requireAuth, resendSigningEmail);
+router.delete("/signing-emails/:id/delete", requireAuth, deleteSigningEmail);
 
 // Report emails (admin only: they contain invoice amounts)
 router.get("/report-emails", requireAuth, adminOnly, getReportEmails);

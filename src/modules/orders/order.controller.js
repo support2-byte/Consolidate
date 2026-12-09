@@ -219,9 +219,12 @@ export async function createOrder(req, res) {
       } = await client.query(
         `SELECT bc.imported_order_id,
                 EXISTS (SELECT 1 FROM booking_confirmation_senders s
-                         WHERE s.booking_form_id = bc.id AND s.booking_submitted_at IS NOT NULL) AS sender_done,
-                EXISTS (SELECT 1 FROM booking_confirmation_receivers r
-                         WHERE r.booking_form_id = bc.id AND r.booking_submitted_at IS NOT NULL) AS receiver_done
+                          LEFT JOIN booking_party_approvals a
+                            ON a.party_type = 'sender' AND a.party_id = s.id
+                         WHERE s.booking_form_id = bc.id
+                           AND CASE WHEN a.signing_party_id IS NULL
+                                    THEN s.booking_submitted_at IS NOT NULL
+                                    ELSE COALESCE(a.approved, false) END) AS sender_done
            FROM booking_confirmations bc
           WHERE bc.id = $1
           FOR UPDATE OF bc`,
@@ -241,12 +244,12 @@ export async function createOrder(req, res) {
           error: "This booking form has already been imported into an order",
         });
       }
-      if (!form.sender_done || !form.receiver_done) {
+      if (!form.sender_done) {
         await client.query("ROLLBACK");
         return res.status(400).json({
           success: false,
           error:
-            "Both sender and receiver must submit their forms before importing",
+            "The sender must submit the form (and have it approved, if sent for signature) before importing",
         });
       }
     }
@@ -7081,18 +7084,22 @@ export const listBookingFormsForImport = async (req, res) => {
           json_agg(DISTINCT jsonb_build_object(
             'id', s.id, 'name', s.name, 'email', s.email,
             'phone', s.phone, 'address', s.address,
-            'booking_submitted_at', s.booking_submitted_at,
-            'signature_url', sub_s.signature_url,
-            'form_url', sub_s.form_url
+            'booking_submitted_at', CASE WHEN a_s.signing_party_id IS NULL THEN s.booking_submitted_at
+                                         WHEN a_s.approved THEN a_s.reviewed_at END,
+            'signature_url', CASE WHEN a_s.signing_party_id IS NULL THEN sub_s.signature_url
+                                  WHEN a_s.approved THEN COALESCE(a_s.final_url, 'signed-electronically') END,
+            'form_url', COALESCE(sub_s.form_url, a_s.final_url)
           )) FILTER (WHERE s.id IS NOT NULL), '[]'
         ) AS senders,
         COALESCE(
           json_agg(DISTINCT jsonb_build_object(
             'id', r.id, 'name', r.name, 'email', r.email,
             'phone', r.phone, 'address', r.address,
-            'booking_submitted_at', r.booking_submitted_at,
-            'signature_url', sub_r.signature_url,
-            'form_url', sub_r.form_url
+            'booking_submitted_at', CASE WHEN a_r.signing_party_id IS NULL THEN r.booking_submitted_at
+                                         WHEN a_r.approved THEN a_r.reviewed_at END,
+            'signature_url', CASE WHEN a_r.signing_party_id IS NULL THEN sub_r.signature_url
+                                  WHEN a_r.approved THEN COALESCE(a_r.final_url, 'signed-electronically') END,
+            'form_url', COALESCE(sub_r.form_url, a_r.final_url)
           )) FILTER (WHERE r.id IS NOT NULL), '[]'
         ) AS receivers
       FROM booking_confirmations bc
@@ -7104,6 +7111,10 @@ export const listBookingFormsForImport = async (req, res) => {
         ON sub_s.form_submitter_id = s.id AND sub_s.participant_type = 'sender'
       LEFT JOIN booking_confirmation_submissions sub_r
         ON sub_r.form_submitter_id = r.id AND sub_r.participant_type = 'receiver'
+      LEFT JOIN booking_party_approvals a_s
+        ON a_s.party_type = 'sender' AND a_s.party_id = s.id
+      LEFT JOIN booking_party_approvals a_r
+        ON a_r.party_type = 'receiver' AND a_r.party_id = r.id
       GROUP BY bc.id, c.id, o.id
       ORDER BY bc.created_at DESC
     `);
@@ -7134,28 +7145,34 @@ export const getBookingFormForImport = async (req, res) => {
     }
 
     const sendersRes = await pool.query(
-      `SELECT id, name, email, phone, address, booking_submitted_at
-         FROM booking_confirmation_senders WHERE booking_form_id = $1`,
+      `SELECT s.id, s.name, s.email, s.phone, s.address,
+              CASE WHEN a.signing_party_id IS NULL THEN s.booking_submitted_at
+                   WHEN a.approved THEN a.reviewed_at END AS booking_submitted_at
+         FROM booking_confirmation_senders s
+         LEFT JOIN booking_party_approvals a ON a.party_type = 'sender' AND a.party_id = s.id
+        WHERE s.booking_form_id = $1`,
       [bookingFormId],
     );
     const receiversRes = await pool.query(
-      `SELECT id, name, email, phone, address, company_name, booking_submitted_at
-         FROM booking_confirmation_receivers WHERE booking_form_id = $1`,
+      `SELECT r.id, r.name, r.email, r.phone, r.address, r.company_name,
+              CASE WHEN a.signing_party_id IS NULL THEN r.booking_submitted_at
+                   WHEN a.approved THEN a.reviewed_at END AS booking_submitted_at
+         FROM booking_confirmation_receivers r
+         LEFT JOIN booking_party_approvals a ON a.party_type = 'receiver' AND a.party_id = r.id
+        WHERE r.booking_form_id = $1`,
       [bookingFormId],
     );
 
-    if (
-      !sendersRes.rows.some((s) => s.booking_submitted_at) ||
-      !receiversRes.rows.some((r) => r.booking_submitted_at)
-    ) {
+    if (!sendersRes.rows.some((s) => s.booking_submitted_at)) {
       return res.status(400).json({
         error:
-          "Both sender and receiver must submit their forms before importing",
+          "The sender must submit the form (and have it approved, if sent for signature) before importing",
       });
     }
 
     const itemsRes = await pool.query(
-      `SELECT id, category, subcategory, type, qty, weight, place_of_loading, place_of_destination
+      `SELECT id, category, subcategory, type, qty, weight, place_of_loading, place_of_destination,
+              place_of_loading_id, place_of_destination_id
         FROM booking_confirmation_items
         WHERE booking_form_id = $1
         ORDER BY id ASC`,
@@ -7175,6 +7192,20 @@ export const getBookingFormForImport = async (req, res) => {
         [submitterIds],
       );
       formUrl = urlRes.rows[0]?.form_url || null;
+      if (!formUrl) {
+        const signedRes = await pool.query(
+          `SELECT final_url FROM booking_party_approvals
+            WHERE final_url IS NOT NULL
+              AND ((party_type = 'sender'   AND party_id = ANY($1::int[]))
+                OR (party_type = 'receiver' AND party_id = ANY($2::int[])))
+            ORDER BY reviewed_at DESC NULLS LAST LIMIT 1`,
+          [
+            sendersRes.rows.map((s) => s.id),
+            receiversRes.rows.map((r) => r.id),
+          ],
+        );
+        formUrl = signedRes.rows[0]?.final_url || null;
+      }
     }
 
     return res.json({
