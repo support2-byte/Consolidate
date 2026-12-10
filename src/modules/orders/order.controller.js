@@ -19,6 +19,17 @@ import {
   getUnreleasedReceivers,
 } from "../zoho-invoices/zoho-bill.controller.js";
 import crypto from "crypto";
+import {
+  ASSIGNED_ROWS_SQL as assignedRows,
+  assignedRowsSql,
+  resolvedConsignmentSql,
+} from "../../services/assignedRows.js";
+import {
+  checkSplitPicks,
+  containerIdFor,
+  isSplit,
+  loadItemContainers,
+} from "../../services/collectionContainers.js";
 
 const ORDER_TRACKING_PREFIX = "RGSL-ORD-";
 const ITEM_TRACKING_PREFIX = "RGSL-ITM-";
@@ -1386,11 +1397,11 @@ function buildOrdersWhere(filters = {}) {
         EXISTS (
           SELECT 1
           FROM (
-            SELECT DISTINCT ON (h.detail_id, h.cid, h.consignment_id)
+            SELECT DISTINCT ON (h.detail_id, h.cid)
                    h.cid, h.action_type
               FROM container_assignment_history h
              WHERE h.order_id = o.id
-             ORDER BY h.detail_id, h.cid, h.consignment_id, h.id DESC
+             ORDER BY h.detail_id, h.cid, h.id DESC
           ) a
           WHERE a.action_type = 'ASSIGN'
           HAVING COUNT(DISTINCT a.cid) > 1
@@ -1537,13 +1548,13 @@ export const getOrders = async (req, res) => {
                               COALESCE(SUM(x.assigned_qty), 0) AS assigned_qty,
                               COALESCE(SUM(x.assigned_weight_kg), 0) AS assigned_weight_kg
                             FROM (
-                              SELECT DISTINCT ON (h.consignment_id)
+                              SELECT DISTINCT ON (h.cid)
                                 h.assigned_qty, h.assigned_weight_kg, h.action_type
                               FROM container_assignment_history h
                               WHERE h.order_id = o.id
                                 AND h.cid = cm.cid
                                 AND h.detail_id = oi.id
-                              ORDER BY h.consignment_id, h.id DESC
+                              ORDER BY h.cid, h.id DESC
                             ) x
                             WHERE x.action_type = 'ASSIGN'
                           ) asg ON true
@@ -1594,11 +1605,11 @@ export const getOrders = async (req, res) => {
                            AND EXISTS (
                              SELECT 1
                                FROM (
-                                 SELECT DISTINCT ON (h.cid, h.consignment_id)
+                                 SELECT DISTINCT ON (h.cid)
                                         h.cid, h.action_type
                                    FROM container_assignment_history h
                                   WHERE h.detail_id = oi.id
-                                  ORDER BY h.cid, h.consignment_id, h.id DESC
+                                  ORDER BY h.cid, h.id DESC
                                ) a
                               WHERE a.cid = t.container_id
                                 AND a.action_type = 'ASSIGN'
@@ -1664,11 +1675,11 @@ export const getOrders = async (req, res) => {
       LEFT JOIN LATERAL (
         SELECT COUNT(DISTINCT a.cid)::int AS container_count
         FROM (
-          SELECT DISTINCT ON (h.detail_id, h.cid, h.consignment_id)
+          SELECT DISTINCT ON (h.detail_id, h.cid)
                  h.cid, h.action_type
             FROM container_assignment_history h
            WHERE h.order_id = o.id
-           ORDER BY h.detail_id, h.cid, h.consignment_id, h.id DESC
+           ORDER BY h.detail_id, h.cid, h.id DESC
         ) a
         WHERE a.action_type = 'ASSIGN'
       ) cc ON true
@@ -1871,13 +1882,14 @@ export async function exportOrders(req, res) {
                    NULLIF(TRIM(c.shipping_line::text), '')) AS shipping_line_name,
           c.seal_no, c.customs_crn, c.gross_weight
         FROM (
-          SELECT DISTINCT ON (h.detail_id, h.cid, h.consignment_id) h.*
+          SELECT DISTINCT ON (h.detail_id, h.cid) h.*,
+            ${resolvedConsignmentSql("h")} AS resolved_consignment_id
           FROM container_assignment_history h
           WHERE h.order_id = ANY($1::int[])
-          ORDER BY h.detail_id, h.cid, h.consignment_id, h.id DESC
+          ORDER BY h.detail_id, h.cid, h.id DESC
         ) a
         LEFT JOIN container_master cm ON cm.cid = a.cid
-        LEFT JOIN consignments c ON c.id = a.consignment_id
+        LEFT JOIN consignments c ON c.id = a.resolved_consignment_id
         LEFT JOIN vessels v ON v.id = c.vessel
         LEFT JOIN shipping_lines sl
           ON sl.id::text = COALESCE(NULLIF(TRIM(c.shipping_line_id::text), ''),
@@ -2166,10 +2178,10 @@ export async function getOrdersConsignments(req, res) {
           WHERE oi.order_id = o.id
             AND EXISTS (
               SELECT 1 FROM (
-                SELECT DISTINCT ON (h.cid, h.consignment_id) h.cid, h.consignment_id, h.action_type
+                SELECT DISTINCT ON (h.cid) h.cid, ${resolvedConsignmentSql("h")} AS consignment_id, h.action_type
                 FROM container_assignment_history h
                 WHERE h.detail_id = oi.id
-                ORDER BY h.cid, h.consignment_id, h.id DESC
+                ORDER BY h.cid, h.id DESC
               ) x
               WHERE x.action_type = 'ASSIGN'
                 AND x.cid = ANY($${chContainerParam}::int[])
@@ -2214,10 +2226,10 @@ export async function getOrdersConsignments(req, res) {
         WHERE oi.order_id = o.id
           AND EXISTS (
             SELECT 1 FROM (
-              SELECT DISTINCT ON (h.cid, h.consignment_id) h.cid, h.consignment_id, h.action_type
+              SELECT DISTINCT ON (h.cid) h.cid, ${resolvedConsignmentSql("h")} AS consignment_id, h.action_type
               FROM container_assignment_history h
               WHERE h.detail_id = oi.id
-              ORDER BY h.cid, h.consignment_id, h.id DESC
+              ORDER BY h.cid, h.id DESC
             ) x
             WHERE x.action_type = 'ASSIGN'
               AND x.consignment_id = $${cidParam2}
@@ -2225,31 +2237,10 @@ export async function getOrdersConsignments(req, res) {
       )`;
     }
 
-    const assignedRows = `
-      SELECT x.* FROM (
-        SELECT DISTINCT ON (h.cid, h.consignment_id)
-          h.cid, h.consignment_id, h.assigned_qty, h.assigned_weight_kg, h.action_type
-        FROM container_assignment_history h
-        WHERE h.detail_id = oi.id
-        ORDER BY h.cid, h.consignment_id, h.id DESC
-      ) x
-      WHERE x.action_type = 'ASSIGN'
-    `;
-
     const consignmentIdInt = consignment_id
       ? parseInt(consignment_id, 10)
       : null;
-    const assignedRowsForDetails = `
-      SELECT x.* FROM (
-        SELECT DISTINCT ON (h.cid, h.consignment_id)
-          h.cid, h.consignment_id, h.assigned_qty, h.assigned_weight_kg, h.action_type
-        FROM container_assignment_history h
-        WHERE h.detail_id = oi.id
-        ${Number.isInteger(consignmentIdInt) ? `AND h.consignment_id = ${consignmentIdInt}` : ""}
-        ORDER BY h.cid, h.consignment_id, h.id DESC
-      ) x
-      WHERE x.action_type = 'ASSIGN'
-    `;
+    const assignedRowsForDetails = assignedRowsSql(consignmentIdInt);
 
     const containerDetailsSub = `
       COALESCE((
@@ -2288,11 +2279,11 @@ export async function getOrdersConsignments(req, res) {
           SELECT DISTINCT ON (a.cid) a.cid, t.status,
                  TO_CHAR(t.eta, 'YYYY-MM-DD') AS eta
             FROM (
-              SELECT DISTINCT ON (h.cid, h.consignment_id)
-                     h.cid, h.consignment_id, h.action_type
+              SELECT DISTINCT ON (h.cid)
+                     h.cid, ${resolvedConsignmentSql("h")} AS consignment_id, h.action_type
                 FROM container_assignment_history h
                WHERE h.detail_id = oi.id
-               ORDER BY h.cid, h.consignment_id, h.id DESC
+               ORDER BY h.cid, h.id DESC
             ) a
             JOIN LATERAL (
               SELECT t2.status, t2.eta
@@ -2340,10 +2331,10 @@ export async function getOrdersConsignments(req, res) {
       WHERE oi.receiver_id = r.id
         AND EXISTS (
           SELECT 1 FROM (
-            SELECT DISTINCT ON (h.cid, h.consignment_id) h.action_type, h.consignment_id
+            SELECT DISTINCT ON (h.cid) h.action_type, ${resolvedConsignmentSql("h")} AS consignment_id
             FROM container_assignment_history h
             WHERE h.detail_id = oi.id
-            ORDER BY h.cid, h.consignment_id, h.id DESC
+            ORDER BY h.cid, h.id DESC
           ) x
           WHERE x.action_type = 'ASSIGN'
             AND x.consignment_id = ${parseInt(consignment_id, 10)}
@@ -2541,17 +2532,6 @@ export async function getOrderById(req, res) {
 
     const orderRow = orderResult.rows[0];
 
-    const assignedRows = `
-      SELECT x.* FROM (
-        SELECT DISTINCT ON (h.cid, h.consignment_id)
-          h.cid, h.consignment_id, h.assigned_qty, h.assigned_weight_kg, h.action_type
-        FROM container_assignment_history h
-        WHERE h.detail_id = oi.id
-        ORDER BY h.cid, h.consignment_id, h.id DESC
-      ) x
-      WHERE x.action_type = 'ASSIGN'
-    `;
-
     const containerDetailsSub = `
       COALESCE((
         SELECT json_agg(
@@ -2569,6 +2549,11 @@ export async function getOrderById(req, res) {
               SELECT SUM(a2.assigned_qty) FROM (${assignedRows}) a2
             ), 0))::int,
             'assign_total_box', COALESCE(ar.assigned_qty, 0)::text,
+            'delivered_qty',   COALESCE(cdel.qty, 0)::int,
+            'remaining_qty',   LEAST(
+              GREATEST(0, COALESCE(ar.assigned_qty, 0) - COALESCE(cdel.qty, 0)),
+              GREATEST(0, COALESCE(oi.remaining_qty, oi.total_number, 0))
+            )::int,
             'consignment_id',  ar.consignment_id,
             'consignment_number', cons.consignment_number,
             'item_status',     COALESCE(ct.status, 'Created'),
@@ -2579,6 +2564,11 @@ export async function getOrderById(req, res) {
         FROM (${assignedRows}) ar
         LEFT JOIN container_master cm2 ON cm2.cid = ar.cid
         LEFT JOIN consignments cons ON cons.id = ar.consignment_id
+        LEFT JOIN LATERAL (
+          SELECT COALESCE(SUM(oci.qty_delivered), 0)::int AS qty
+          FROM order_collection_items oci
+          WHERE oci.order_item_id = oi.id AND oci.container_id = ar.cid
+        ) cdel ON true
         LEFT JOIN LATERAL (
           SELECT availability AS derived_status
           FROM container_status
@@ -4464,7 +4454,12 @@ const notCollectableMessage = (items) =>
 
 // Moves the given items to "Shipment Delivered" (tracking row, item/receiver/order
 // status sync, status emails and delivered roll-up) inside the caller's transaction.
-async function markItemsShipmentDelivered(client, req, itemIds) {
+async function markItemsShipmentDelivered(
+  client,
+  req,
+  itemIds,
+  containerIds = null,
+) {
   const ids = [...new Set((itemIds || []).map(Number).filter(Boolean))];
   if (!ids.length) return [];
   const statusRow = await getStatusRow(client, "order", DELIVERED_STATUS);
@@ -4474,11 +4469,24 @@ async function markItemsShipmentDelivered(client, req, itemIds) {
   const eta = (await calculateETA(client, statusRow.order_status))?.eta ?? null;
   return applyItemStatus(client, {
     itemIds: ids,
+    containerIds,
     statusRow,
     eta,
     createdBy: req.user?.email || req.user?.username || "system",
     moduleId: 5,
   });
+}
+
+async function markPickedDelivered(client, req, picks) {
+  const plain = [];
+  for (const [itemId, cids] of picks) {
+    if (cids?.size) {
+      await markItemsShipmentDelivered(client, req, [itemId], [...cids]);
+    } else {
+      plain.push(itemId);
+    }
+  }
+  if (plain.length) await markItemsShipmentDelivered(client, req, plain);
 }
 
 async function resolveItemContainer(client, orderId, itemRef, cid) {
@@ -4872,17 +4880,6 @@ export async function getOrderByItemRef(req, res) {
 
     const orderMap = {};
 
-    const assignedRows = `
-      SELECT x.* FROM (
-        SELECT DISTINCT ON (h.cid, h.consignment_id)
-          h.cid, h.consignment_id, h.assigned_qty, h.assigned_weight_kg, h.action_type
-        FROM container_assignment_history h
-        WHERE h.detail_id = oi.id
-        ORDER BY h.cid, h.consignment_id, h.id DESC
-      ) x
-      WHERE x.action_type = 'ASSIGN'
-    `;
-
     const itemIds = [...new Set(rows.map((r) => r.item_id).filter(Boolean))];
     const shipRes = await pool.query(
       `SELECT oi.id AS item_id,
@@ -5153,11 +5150,11 @@ export async function getOrderByTrackingId(req, res) {
         COALESCE((
           SELECT SUM(a2.assigned_qty)
           FROM (
-            SELECT DISTINCT ON (h2.cid, h2.consignment_id)
+            SELECT DISTINCT ON (h2.cid)
               h2.assigned_qty, h2.action_type
             FROM container_assignment_history h2
             WHERE h2.detail_id = oi.id
-            ORDER BY h2.cid, h2.consignment_id, h2.id DESC
+            ORDER BY h2.cid, h2.id DESC
           ) a2
           WHERE a2.action_type = 'ASSIGN'
         ), 0)::int AS total_assigned_all
@@ -5467,17 +5464,6 @@ export async function getOrderByOrderId(req, res) {
     const safeIntCast = (val) => `COALESCE(${val}, 0)`;
     const safeNumericCast = (val) => `COALESCE(${val}, 0)`;
 
-    const assignedRows = `
-      SELECT x.* FROM (
-        SELECT DISTINCT ON (h.cid, h.consignment_id)
-          h.cid, h.consignment_id, h.assigned_qty, h.assigned_weight_kg, h.action_type
-        FROM container_assignment_history h
-        WHERE h.detail_id = oi.id
-        ORDER BY h.cid, h.consignment_id, h.id DESC
-      ) x
-      WHERE x.action_type = 'ASSIGN'
-    `;
-
     const containerDetailsSub = `
       COALESCE((
         SELECT jsonb_agg(
@@ -5739,17 +5725,6 @@ export async function getOrderByRglBookingNo(req, res) {
   try {
     const safeIntCast = (val) => `COALESCE(${val}, 0)`;
     const safeNumericCast = (val) => `COALESCE(${val}, 0)`;
-
-    const assignedRows = `
-      SELECT x.* FROM (
-        SELECT DISTINCT ON (h.cid, h.consignment_id)
-          h.cid, h.consignment_id, h.assigned_qty, h.assigned_weight_kg, h.action_type
-        FROM container_assignment_history h
-        WHERE h.detail_id = oi.id
-        ORDER BY h.cid, h.consignment_id, h.id DESC
-      ) x
-      WHERE x.action_type = 'ASSIGN'
-    `;
 
     const containerDetailsSub = `
       COALESCE((
@@ -6704,9 +6679,11 @@ export async function createOrderCollections(req, res) {
         ),
       ),
     ];
+    let containersByItem = new Map();
     if (pickedItemIds.length) {
       const { rows: pickedRows } = await client.query(
-        `SELECT id, item_ref, status
+        `SELECT id, item_ref, status,
+                GREATEST(0, COALESCE(remaining_qty, total_number, 0))::int AS remaining
            FROM order_items
           WHERE id = ANY($1::int[]) AND order_id = $2
           FOR UPDATE`,
@@ -6718,12 +6695,35 @@ export async function createOrderCollections(req, res) {
           .status(404)
           .json({ error: "One or more items do not belong to this order" });
       }
-      const notReady = pickedRows.filter((r) => !isCollectableStatus(r.status));
+      containersByItem = await loadItemContainers(client, pickedItemIds);
+      const notReady = pickedRows.filter(
+        (r) =>
+          !isSplit(containersByItem.get(r.id)) &&
+          !isCollectableStatus(r.status),
+      );
       if (notReady.length) {
         await client.query("ROLLBACK");
         return res.status(400).json({ error: notCollectableMessage(notReady) });
       }
+      const splitError = checkSplitPicks(
+        collections.flatMap((c) =>
+          (c.items || []).map((it) => ({
+            orderItemId: Number(it.orderItemId),
+            itemRef: it.itemRef,
+            containerId: it.containerId,
+            qty: parseInt(it.qtyDelivered) || 0,
+          })),
+        ),
+        containersByItem,
+        new Map(pickedRows.map((r) => [r.id, r.remaining])),
+      );
+      if (splitError) {
+        await client.query("ROLLBACK");
+        return res.status(400).json({ error: splitError });
+      }
     }
+
+    const deliveredPicks = new Map();
 
     const filesByReceiver = {};
     for (const f of files) {
@@ -6830,19 +6830,29 @@ export async function createOrderCollections(req, res) {
       const itemValues = [];
       const itemPlaceholders = c.items
         .map((it, idx) => {
-          const base = idx * 4;
+          const base = idx * 5;
+          const containers = containersByItem.get(Number(it.orderItemId));
+          const containerId = containerIdFor(containers, it.containerId);
+          if (isSplit(containers)) {
+            const set = deliveredPicks.get(Number(it.orderItemId)) || new Set();
+            set.add(containerId);
+            deliveredPicks.set(Number(it.orderItemId), set);
+          } else if (!deliveredPicks.has(Number(it.orderItemId))) {
+            deliveredPicks.set(Number(it.orderItemId), null);
+          }
           itemValues.push(
             collectionId,
             it.orderItemId,
             it.itemRef,
             parseInt(it.qtyDelivered),
+            containerId,
           );
-          return `($${base + 1}, $${base + 2}, $${base + 3}, $${base + 4})`;
+          return `($${base + 1}, $${base + 2}, $${base + 3}, $${base + 4}, $${base + 5})`;
         })
         .join(", ");
 
       await client.query(
-        `INSERT INTO order_collection_items (collection_id, order_item_id, item_ref, qty_delivered)
+        `INSERT INTO order_collection_items (collection_id, order_item_id, item_ref, qty_delivered, container_id)
          VALUES ${itemPlaceholders}`,
         itemValues,
       );
@@ -6906,7 +6916,7 @@ export async function createOrderCollections(req, res) {
     }
 
     // Any collection (partial or full) moves the collected items to Shipment Delivered
-    await markItemsShipmentDelivered(client, req, pickedItemIds);
+    await markPickedDelivered(client, req, deliveredPicks);
 
     await client.query(
       `UPDATE orders o
@@ -7781,11 +7791,46 @@ export async function markOrderCollected(req, res) {
       });
     }
 
-    // Fully collected needs EVERY open item to be Ready for Delivery / Shipment Delivered
-    const notReady = open.filter((i) => !isCollectableStatus(i.status));
+    const containersByItem = await loadItemContainers(
+      client,
+      open.map((i) => i.id),
+    );
+    const notReady = open.filter(
+      (i) =>
+        !isSplit(containersByItem.get(i.id)) && !isCollectableStatus(i.status),
+    );
     if (notReady.length) {
       await client.query("ROLLBACK");
       return res.status(400).json({ error: notCollectableMessage(notReady) });
+    }
+
+    const picksByItem = new Map();
+    const deliveredPicks = new Map();
+    for (const it of open) {
+      const containers = containersByItem.get(it.id) || [];
+      if (!isSplit(containers)) {
+        picksByItem.set(it.id, [
+          { cid: containers[0]?.cid ?? null, qty: Number(it.remaining) },
+        ]);
+        deliveredPicks.set(it.id, null);
+        continue;
+      }
+      let left = Number(it.remaining);
+      const picks = [];
+      for (const c of containers) {
+        if (!c.ready || c.remaining <= 0 || left <= 0) continue;
+        const qty = Math.min(c.remaining, left);
+        picks.push({ cid: c.cid, qty });
+        left -= qty;
+      }
+      if (!picks.length) {
+        await client.query("ROLLBACK");
+        return res.status(400).json({
+          error: `${it.item_ref} is split across containers and none of them is Ready for Delivery yet`,
+        });
+      }
+      picksByItem.set(it.id, picks);
+      deliveredPicks.set(it.id, new Set(picks.map((p) => p.cid)));
     }
 
     const created = [];
@@ -7803,35 +7848,36 @@ export async function markOrderCollected(req, res) {
       );
       const collectionId = headerRes.rows[0].id;
 
+      const rowsToInsert = items.flatMap((it) =>
+        picksByItem.get(it.id).map((p) => ({ it, ...p })),
+      );
       const vals = [];
-      const ph = items
-        .map((it, idx) => {
-          const b = idx * 4;
-          vals.push(collectionId, it.id, it.item_ref, Number(it.remaining));
-          return `($${b + 1},$${b + 2},$${b + 3},$${b + 4})`;
+      const ph = rowsToInsert
+        .map((row, idx) => {
+          const b = idx * 5;
+          vals.push(collectionId, row.it.id, row.it.item_ref, row.qty, row.cid);
+          return `($${b + 1},$${b + 2},$${b + 3},$${b + 4},$${b + 5})`;
         })
         .join(", ");
       await client.query(
-        `INSERT INTO order_collection_items (collection_id, order_item_id, item_ref, qty_delivered)
+        `INSERT INTO order_collection_items (collection_id, order_item_id, item_ref, qty_delivered, container_id)
          VALUES ${ph}`,
         vals,
       );
 
-      await client.query(
-        `UPDATE order_items
-            SET delivered_qty = COALESCE(delivered_qty, 0) + GREATEST(0, COALESCE(remaining_qty, total_number, 0)),
-                remaining_qty = 0
-          WHERE id = ANY($1::int[])`,
-        [items.map((i) => i.id)],
-      );
+      for (const row of rowsToInsert) {
+        await client.query(
+          `UPDATE order_items
+              SET delivered_qty = COALESCE(delivered_qty, 0) + $1,
+                  remaining_qty = GREATEST(0, COALESCE(remaining_qty, total_number, 0) - $1)
+            WHERE id = $2`,
+          [row.qty, row.it.id],
+        );
+      }
       created.push(collectionId);
     }
 
-    await markItemsShipmentDelivered(
-      client,
-      req,
-      open.map((i) => i.id),
-    );
+    await markPickedDelivered(client, req, deliveredPicks);
 
     await client.query(
       `UPDATE orders o
