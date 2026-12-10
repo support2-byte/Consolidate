@@ -1,5 +1,5 @@
 import pool from "../../db/pool.js";
-import logger from "../../services/logger.js";
+import logger from "../../lib/logger.js";
 import { sendQueuedReportEmail } from "./report.queue.service.js";
 
 const LABELS = {
@@ -9,7 +9,6 @@ const LABELS = {
   due: "Collection with Due Payments",
 };
 
-// GET /api/notifications/report-emails
 export const getReportEmails = async (req, res) => {
   try {
     const { rows } = await pool.query(
@@ -36,7 +35,6 @@ export const getReportEmails = async (req, res) => {
   }
 };
 
-// GET /api/notifications/report-emails/:id  -> stored e-mail + report previews
 export const getReportEmail = async (req, res) => {
   try {
     const { rows } = await pool.query(
@@ -59,7 +57,6 @@ export const getReportEmail = async (req, res) => {
   }
 };
 
-// GET /api/notifications/report-emails/:id/attachments/:fileId/pdf
 export const downloadReportEmailPdf = async (req, res) => {
   try {
     const { rows } = await pool.query(
@@ -82,7 +79,6 @@ export const downloadReportEmailPdf = async (req, res) => {
   }
 };
 
-// POST /api/notifications/report-emails/:id/resend  (also used for first send)
 export const resendReportEmail = async (req, res) => {
   const result = await sendQueuedReportEmail(req.params.id);
   if (result.ok) {
@@ -93,7 +89,6 @@ export const resendReportEmail = async (req, res) => {
     .json({ success: false, message: result.message, row: result.row });
 };
 
-// DELETE /api/notifications/report-emails/:id/delete
 export const deleteReportEmail = async (req, res) => {
   try {
     const { rows } = await pool.query(

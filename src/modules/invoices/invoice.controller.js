@@ -1,8 +1,15 @@
 import pool from "../../db/pool.js";
 import axios from "axios";
-import { getZohoAccessToken } from "../../services/getZohoAccessToken.js";
-import logger from "../../services/logger.js";
-import { createOrder, getOrderStatus } from "../../services/ngeniusService.js";
+import { getZohoAccessToken } from "../../services/zoho/getZohoAccessToken.js";
+import logger from "../../lib/logger.js";
+import {
+  getCompanyForOrder,
+  getDefaultCompany,
+} from "../../services/orders/orderCompany.js";
+import {
+  createOrder,
+  getOrderStatus,
+} from "../../services/payments/ngeniusService.js";
 import {
   zohoHeaders,
   zohoParams,
@@ -165,7 +172,6 @@ export async function createOverstayedInvoice(req, res) {
       receiverId,
       itemRef,
       overstayDays,
-      baseRate,
       taxPercent,
       subtotal,
       total,
@@ -320,7 +326,7 @@ export const getInvoicePayment = async (req, res) => {
           receiverContact: null,
           receiverEmail: null,
         },
-        company: null,
+        company: await getDefaultCompany(),
       });
     }
 
@@ -428,7 +434,7 @@ export const getInvoicePayment = async (req, res) => {
             receiverEmail: receiverRow.receiver_email,
           }
         : null,
-      company: null,
+      company: await getCompanyForOrder(orderId),
     });
   } catch (error) {
     console.error("getInvoicePayment error:", error);

@@ -1,11 +1,11 @@
 import pool from "../../db/pool.js";
-import logger from "../../services/logger.js";
+import logger from "../../lib/logger.js";
 import {
   buildRfdReport,
   buildCollectionsReport,
   partyInvoices,
   REPORT_TZ,
-} from "../../services/reportBuilder.js";
+} from "../../services/reports/reportBuilder.js";
 
 const dayKey = (d) =>
   new Intl.DateTimeFormat("en-CA", {
@@ -31,10 +31,8 @@ const norm = (v) =>
     .trim()
     .toLowerCase();
 
-// "38053A" -> "38053" (partial shipments of one form share the invoice)
 const formKeyOf = (v) => norm(v).replace(/[a-z]+$/, "");
 
-// the single run of 4+ digits in a form / order number, no leading zeros
 const digitKeyOf = (v) => {
   const runs = String(v ?? "").match(/\d{4,}/g);
   return runs && runs.length === 1 ? runs[0].replace(/^0+/, "") || null : null;
@@ -67,21 +65,9 @@ const loadAssigns = async (itemIds) => {
   return mapAssigns(rows);
 };
 
-/* ------------------------------------------------------------------ *
- * Invoices
- *
- * An order is linked to its Zoho invoices through the order number on the
- * invoice (= the order's form number, rgl_booking_number). Zoho data is typed
- * by hand, so the link is tolerant: it also accepts a trailing letter
- * (38053A), a prefix / suffix around the number (RGL-38053), leading zeros,
- * and the order's booking ref in order_number or reference_number.
- * Only void invoices are skipped; drafts count, as on the Finance page.
- * ------------------------------------------------------------------ */
-
-// orders: [{ formNo, bookingRef }]
 const buildKeyIndex = (orders) => {
-  const exact = new Map(); // lower-case text -> form key
-  const digits = new Map(); // number without zeros -> form key
+  const exact = new Map();
+  const digits = new Map();
   const put = (m, k, fk) => {
     if (k && !m.has(k)) m.set(k, fk);
   };
@@ -175,9 +161,6 @@ const loadInvoices = async (orders, today) => {
   return { fetched: rows.length, invoices, unmatched };
 };
 
-// consignment numbers whose place belongs to a port.
-// column "destination" -> POD (Dubai), "origin" -> POL (Karachi);
-// consignments.<column> = places.name, places.port = <port>
 const loadPortConsignments = async (column, port, tag) => {
   if (!["destination", "origin"].includes(column))
     throw new Error("bad column");
@@ -250,7 +233,6 @@ const isRegionAssign = (set, a) =>
       .replace(/^c(?=[0-9])/, ""),
   );
 
-// when nothing matched, log what the invoice table really looks like
 const logInvoiceSample = async (tag, orders) => {
   try {
     const { rows } = await pool.query(
@@ -266,20 +248,8 @@ const logInvoiceSample = async (tag, orders) => {
   }
 };
 
-/* ------------------------------------------------------------------ *
- * Warehouse outstanding report (consignments at "Ready for Delivery")
- * ------------------------------------------------------------------ */
-
 const RFD_STATUS = "Ready for Delivery";
 
-/**
- * Everything that is at Ready for Delivery right now, from the first record up
- * to today (no start date). RFD is mostly marked per order item, sometimes per
- * consignment, so both are checked and merged. Each order item appears once.
- *   - item-wise: the item's status (status, else consignment_status) is Ready for Delivery
- *   - consignment-wise: the item is assigned to a consignment at that status
- * Only what has not been collected yet (order_items.remaining_qty) is listed.
- */
 export const generateRfdReport = async (
   now = new Date(),
   { dubaiOnly = false, karachiOnly = false } = {},
@@ -289,7 +259,6 @@ export const generateRfdReport = async (
   const empty = () =>
     buildRfdReport({ items: [], assigns: [], invoices: [], now });
 
-  // consignment-wise
   const { rows: consRows } = await pool.query(
     `SELECT id FROM consignments WHERE status = $1`,
     [RFD_STATUS],
@@ -314,7 +283,6 @@ export const generateRfdReport = async (
     consAssigns = mapAssigns(rows);
   }
 
-  // item-wise (order-wise)
   const { rows: statusRows } = await pool.query(
     `SELECT oi.id
        FROM order_items oi
@@ -324,8 +292,6 @@ export const generateRfdReport = async (
   const itemWiseIds = new Set(statusRows.map((r) => Number(r.id)));
   const itemAssigns = await loadAssigns([...itemWiseIds]);
 
-  // one entry per order item: item-wise items keep all their assignments,
-  // consignment-wise items only those in the RFD consignment(s)
   const assignsByItem = new Map();
   for (const a of itemAssigns) {
     if (!assignsByItem.has(a.detailId)) assignsByItem.set(a.detailId, []);
@@ -355,7 +321,6 @@ export const generateRfdReport = async (
     [itemIds],
   );
 
-  // still in the warehouse = not yet collected
   const items = itemRows
     .map((r) => {
       const id = Number(r.item_id);
@@ -364,7 +329,6 @@ export const generateRfdReport = async (
         0,
       );
       const total = Number(r.total_qty);
-      // remaining_qty is kept up to date by the collection endpoints
       const left = Number(r.remaining_qty);
       const remaining = itemWiseIds.has(id)
         ? left
@@ -385,9 +349,6 @@ export const generateRfdReport = async (
     })
     .filter((i) => i.remaining > 0);
 
-  // drop orders that are fully collected per the collection records
-  // (every item of the order delivered >= its total); those belong in the
-  // Collection report only
   if (items.length) {
     const { rows: done } = await pool.query(
       `SELECT oi.order_id
@@ -460,12 +421,6 @@ export const generateRfdReport = async (
   return report;
 };
 
-/* ------------------------------------------------------------------ *
- * Warehouse delivery & collection report
- * ------------------------------------------------------------------ */
-
-// Orders released on an earlier day that still owe money stay in the daily
-// collection report until they are paid. How far back to look (days).
 const DUE_LOOKBACK_DAYS = Math.max(
   1,
   Number(process.env.REPORT_DUE_LOOKBACK_DAYS) || 365,
@@ -489,7 +444,6 @@ export const generateCollectionsReport = async (
             o.booking_ref, o.created_at AS order_created, s.sender_name,
             r.receiver_name, oc.collection_method, oc.collection_scope, oc.created_at`;
 
-  // released today
   const { rows: colRows } = await pool.query(
     `SELECT ${COL_COLS}
        FROM order_collections oc
@@ -500,7 +454,6 @@ export const generateCollectionsReport = async (
     [today, REPORT_TZ],
   );
 
-  // released on earlier days: the latest release of each order (candidates)
   const { rows: pastRows } = await pool.query(
     `SELECT DISTINCT ON (oc.order_id) ${COL_COLS}
        FROM order_collections oc
@@ -519,8 +472,6 @@ export const generateCollectionsReport = async (
     ],
   );
 
-  // earlier collections of orders that also have a collection today, so an
-  // order collected in several steps shows every step (own date and time)
   const todayOrderIds = colRows.map((c) => Number(c.order_id));
   const { rows: earlierRows } = todayOrderIds.length
     ? await pool.query(
@@ -565,7 +516,6 @@ export const generateCollectionsReport = async (
     });
   if (!todays.length && !candidates.length) return emptyReport();
 
-  // invoices for every candidate, then keep only the ones still owing money
   const inv = await loadInvoices([...todays, ...candidates], today);
   const invForms = new Map();
   for (const i of inv.invoices) {
@@ -638,7 +588,6 @@ export const generateCollectionsReport = async (
     view,
   });
 
-  // invoices on these orders that belong to other customers (not counted)
   const ignored = [];
   for (const c of collections) {
     const all = invForms.get(formKeyOf(c.formNo)) || [];

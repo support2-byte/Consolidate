@@ -20,7 +20,7 @@ import {
   getAttachmentSignedUrl,
 } from "./container.controller.js";
 import { handleContainerUpload } from "../../middleware/handleUpload.js";
-import { requireAuth } from "../../modules/auth/auth.middleware.js";
+import { requireAuth } from "../auth/auth.middleware.js";
 
 const router = express.Router();
 
@@ -400,6 +400,10 @@ router.delete(
   deleteContainerAttachment,
 );
 
-router.get("/attachments/:attachmentId/signed-url", getAttachmentSignedUrl);
+router.get(
+  "/attachments/:attachmentId/signed-url",
+  requireAuth,
+  getAttachmentSignedUrl,
+);
 
 export default router;

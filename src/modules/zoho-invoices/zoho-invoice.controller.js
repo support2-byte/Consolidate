@@ -1,14 +1,14 @@
 import axios from "axios";
-import { getZohoAccessToken } from "../../services/getZohoAccessToken.js";
-import logger from "../../services/logger.js";
+import { getZohoAccessToken } from "../../services/zoho/getZohoAccessToken.js";
+import logger from "../../lib/logger.js";
 import pool from "../../db/pool.js";
 
-export const CUSTOM_FIELD_LABELS = {
+const CUSTOM_FIELD_LABELS = {
   orderNumber: "Order Number",
   consignmentNumber: "Consignment Number",
 };
 
-export const extractCustomField = (customFields = [], label) => {
+const extractCustomField = (customFields = [], label) => {
   const match = customFields.find(
     (f) => f.label?.trim().toLowerCase() === label.toLowerCase(),
   );
@@ -50,17 +50,6 @@ export const getBooksBaseUrl = () => {
   ).replace(/\/+$/, "");
   return domain.includes("/books/") ? domain : `${domain}/books/v3`;
 };
-
-const ALLOWED_STATUS = [
-  "draft",
-  "sent",
-  "viewed",
-  "unpaid",
-  "partially_paid",
-  "overdue",
-  "paid",
-  "void",
-];
 
 const invoiceDetailCache = new Map();
 const DETAIL_CACHE_TTL_MS = 60_000;
@@ -364,7 +353,7 @@ const syncInvoiceRows = async (list, token, syncedBy = null) => {
   return changed.length;
 };
 
-export const runZohoSync = async () => {
+const runZohoSync = async () => {
   const token = await getZohoAccessToken();
   const list = await fetchAllZohoInvoiceList(token);
   const synced = await syncInvoiceRows(list, token);
@@ -392,77 +381,12 @@ export const getConsignmentFormNumbers = async (consignmentNumber) => {
   return rows.map((r) => r.form_no);
 };
 
-const scanInvoicesForForms = async (
-  token,
-  forms,
-  { consignmentNumber = null, maxPages = 5 } = {},
-) => {
-  const orderFilter =
-    process.env.ZOHO_INVOICE_ORDER_FILTER || "cf_order_number";
-  const consignmentFilter =
-    process.env.ZOHO_INVOICE_CONSIGNMENT_FILTER || "cf_consignment_number";
-  const wanted = forms
-    .map((f) =>
-      String(f ?? "")
-        .trim()
-        .toLowerCase(),
-    )
-    .filter(Boolean);
-  if (!wanted.length) return [];
-
-  const wantedCons = consignmentNumber
-    ? stripConsignmentPrefix(consignmentNumber).toLowerCase()
-    : null;
-
-  const found = [];
-  let scanned = 0;
-  for (let page = 1; page <= maxPages; page++) {
-    const r = await withRetry(() =>
-      axios.get(`${getBooksBaseUrl()}/invoices`, {
-        headers: { Authorization: `Zoho-oauthtoken ${token}` },
-        params: {
-          organization_id: process.env.ZOHO_BOOKS_ORG_ID,
-          page,
-          per_page: 200,
-          sort_column: "created_time",
-          sort_order: "D",
-        },
-      }),
-    );
-    const invoices = r.data.invoices || [];
-    scanned += invoices.length;
-    for (const i of invoices) {
-      const v = String(i[orderFilter] ?? "")
-        .trim()
-        .toLowerCase();
-      if (!v || !wanted.some((w) => v.startsWith(w))) continue;
-
-      if (wantedCons) {
-        const c = stripConsignmentPrefix(i[consignmentFilter]).toLowerCase();
-        if (c !== wantedCons) continue;
-      }
-      found.push(i);
-    }
-    if (!r.data.page_context?.has_more_page) break;
-  }
-  logger.info("[INV-SCAN]", {
-    forms: wanted,
-    consignment: wantedCons,
-    scanned,
-    found: found.map(
-      (i) => `${i.invoice_number}:${i[orderFilter]}:${i[consignmentFilter]}`,
-    ),
-  });
-  return found;
-};
-
 const scanInvoicesByConsignment = async (token, consignmentNumber) => {
   const consignmentFilter =
     process.env.ZOHO_INVOICE_CONSIGNMENT_FILTER || "cf_consignment_number";
   const wanted = stripConsignmentPrefix(consignmentNumber).toLowerCase();
   if (!wanted) return [];
 
-  // ONE filtered request (max 2 pages as a safety guard) instead of scanning 5 pages
   const list = await fetchAllZohoInvoiceList(
     token,
     { [consignmentFilter]: toZohoConsignment(consignmentNumber) },
@@ -481,8 +405,6 @@ const scanInvoicesByConsignment = async (token, consignmentNumber) => {
   return found;
 };
 
-// Look up invoices by the order form number ONLY, asking Zoho to filter on the
-// custom field instead of scanning the newest 1,000 invoices.
 const scanInvoicesByOrderNumber = async (token, formNo) => {
   const orderFilter =
     process.env.ZOHO_INVOICE_ORDER_FILTER || "cf_order_number";
@@ -490,7 +412,6 @@ const scanInvoicesByOrderNumber = async (token, formNo) => {
   const wanted = form.toLowerCase();
   if (!wanted) return [];
 
-  // exact form number, or form number + part letters (1234A, 1234B)
   const matches = (i) => {
     const v = String(i[orderFilter] ?? "")
       .trim()
@@ -498,7 +419,6 @@ const scanInvoicesByOrderNumber = async (token, formNo) => {
     return v === wanted || v.replace(/[a-z]+$/, "") === wanted;
   };
 
-  // 1) startswith finds 1234, 1234A, 1234B in one request
   let list = [];
   try {
     list = await fetchAllZohoInvoiceList(
@@ -516,7 +436,6 @@ const scanInvoicesByOrderNumber = async (token, formNo) => {
   }
   let found = list.filter(matches);
 
-  // 2) fall back to an exact filter if startswith found nothing
   if (!found.length) {
     list = await fetchAllZohoInvoiceList(token, { [orderFilter]: form }, 2);
     found = list.filter(matches);

@@ -1,6 +1,6 @@
 import multer from "multer";
 import { CloudinaryStorage } from "multer-storage-cloudinary";
-import cloudinary from "../services/cloudinary.js";
+import cloudinary from "../lib/cloudinary.js";
 
 cloudinary.config({
   cloud_name: process.env.CLOUDINARY_CLOUD_NAME,
@@ -33,6 +33,34 @@ const storage = new CloudinaryStorage({
     };
   },
 });
+
+const ATTACHMENT_FORMATS = [
+  "jpg",
+  "jpeg",
+  "png",
+  "gif",
+  "pdf",
+  "doc",
+  "docx",
+  "xls",
+  "xlsx",
+];
+
+const ATTACHMENT_MIME_TYPES = [
+  "image/jpeg",
+  "image/png",
+  "image/gif",
+  "application/pdf",
+  "application/msword",
+  "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+  "application/vnd.ms-excel",
+  "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+];
+
+const attachmentFileFilter = (req, file, cb) => {
+  if (ATTACHMENT_MIME_TYPES.includes(file.mimetype)) cb(null, true);
+  else cb(new Error("Invalid file type. Allowed: images, PDF, Word, Excel"));
+};
 
 const upload = multer({
   storage,
@@ -129,37 +157,14 @@ export const containerUpload = multer({
       return {
         folder,
         public_id: isImage ? basePublicId : `${basePublicId}.${ext}`,
-        allowed_formats: [
-          "jpg",
-          "jpeg",
-          "png",
-          "gif",
-          "pdf",
-          "doc",
-          "docx",
-          "xls",
-          "xlsx",
-        ],
+        allowed_formats: ATTACHMENT_FORMATS,
         resource_type: isImage ? "image" : "raw",
         type: isImage ? "upload" : "authenticated",
       };
     },
   }),
   limits: { fileSize: 5 * 1024 * 1024, files: 5 },
-  fileFilter: (req, file, cb) => {
-    const allowedTypes = [
-      "image/jpeg",
-      "image/png",
-      "image/gif",
-      "application/pdf",
-      "application/msword",
-      "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
-      "application/vnd.ms-excel",
-      "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-    ];
-    if (allowedTypes.includes(file.mimetype)) cb(null, true);
-    else cb(new Error("Invalid file type. Allowed: images, PDF, Word, Excel"));
-  },
+  fileFilter: attachmentFileFilter,
 }).array("files", 5);
 
 export const kycUpload = multer({
@@ -236,7 +241,7 @@ export const companyUpload = multer({
         .toString()
         .toUpperCase()
         .trim()
-        .replace(/[^A-Z0-9]+/g, "_") // strip anything Cloudinary public_id can't take (&, /, etc.)
+        .replace(/[^A-Z0-9]+/g, "_")
         .replace(/^_+|_+$/g, "");
 
       const label = file.fieldname;
@@ -317,37 +322,14 @@ export const consignmentUpload = multer({
       return {
         folder: `consolidate-app/consignments/${consignmentId}`,
         public_id: isImage ? basePublicId : `${basePublicId}.${ext}`,
-        allowed_formats: [
-          "jpg",
-          "jpeg",
-          "png",
-          "gif",
-          "pdf",
-          "doc",
-          "docx",
-          "xls",
-          "xlsx",
-        ],
+        allowed_formats: ATTACHMENT_FORMATS,
         resource_type: isImage ? "image" : "raw",
         type: isImage ? "upload" : "authenticated",
       };
     },
   }),
   limits: { fileSize: 5 * 1024 * 1024, files: 5 },
-  fileFilter: (req, file, cb) => {
-    const allowedTypes = [
-      "image/jpeg",
-      "image/png",
-      "image/gif",
-      "application/pdf",
-      "application/msword",
-      "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
-      "application/vnd.ms-excel",
-      "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-    ];
-    if (allowedTypes.includes(file.mimetype)) cb(null, true);
-    else cb(new Error("Invalid file type. Allowed: images, PDF, Word, Excel"));
-  },
+  fileFilter: attachmentFileFilter,
 }).array("files", 5);
 
 export default upload;

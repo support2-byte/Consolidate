@@ -1,4 +1,4 @@
-import { containerUpload } from "../middleware/upload.js";
+import { containerUpload } from "./upload.js";
 
 export const handleContainerUpload = (req, res, next) => {
   containerUpload(req, res, (err) => {

@@ -1,7 +1,6 @@
 import { Router } from "express";
 
 import {
-  register,
   login,
   logout,
   me,
@@ -13,7 +12,7 @@ import {
   logoutAll,
   changePassword,
   requestResetPassword,
-} from "../auth/auth.controller.js";
+} from "./auth.controller.js";
 
 import {
   getMyPermissions,
@@ -26,39 +25,11 @@ import {
   getUserPermissions,
   updateUserPermission,
   getAllPossiblePermissions,
-} from "../auth/rbac.controller.js";
+} from "./rbac.controller.js";
 
-import { requireAuth, requirePermission } from "../auth/auth.middleware.js";
+import { requireAuth, requirePermission } from "./auth.middleware.js";
 
 const router = Router();
-
-/**
- * @swagger
- * /auth/register:
- *   post:
- *     summary: Register a new user
- *     tags: [Auth]
- *     requestBody:
- *       required: true
- *       content:
- *         application/json:
- *           schema:
- *             $ref: '#/components/schemas/RegisterRequest'
- *     responses:
- *       201:
- *         description: User registered successfully
- *         content:
- *           application/json:
- *             schema:
- *               $ref: '#/components/schemas/User'
- *       400:
- *         description: Invalid input
- *         content:
- *           application/json:
- *             schema:
- *               $ref: '#/components/schemas/ErrorResponse'
- */
-router.post("/register", register);
 
 /**
  * @swagger

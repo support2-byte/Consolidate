@@ -19,7 +19,6 @@ import { getFinanceOverview } from "./zoho-finance.controller.js";
 
 const router = express.Router();
 const jobDetailsAccess = requireRole("super admin", "admin");
-// Finance tab (view + sync + bill PDFs): admins and Accounts
 const financeTabAccess = requireRole("super admin", "admin", "accounts");
 const approvalAccess = requireRole("super admin", "admin", "manager");
 

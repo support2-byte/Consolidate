@@ -1,19 +1,12 @@
 import pool from "../../db/pool.js";
-import logger from "../../services/logger.js";
-import { sendConfirmationEmail } from "../../services/sendConfirmationEmail.js";
-import {
-  notifySingleStatusUpdate,
-  sendOrderEmail,
-  sendShipmentEmail,
-} from "../../services/sendOrderEmail.js";
-import { sendInvoiceEmail } from "../../services/sendInvoiceEmail.js";
-import { generateOtp } from "../../services/generateOtp.js";
-import { QUEUES, sendConfirmationById } from "../../services/queueSenders.js";
+import logger from "../../lib/logger.js";
+import { sendInvoiceEmail } from "../../services/email/sendInvoiceEmail.js";
+import { QUEUES, sendConfirmationById } from "../../services/notifications/queueSenders.js";
 import {
   sendSigningQueueById,
   settleSigningQueue,
-} from "../../services/signingService.js";
-import { buildSigningEmailHtml } from "../../services/sendSigningEmail.js";
+} from "../../services/signing/signingService.js";
+import { buildSigningEmailHtml } from "../../services/email/sendSigningEmail.js";
 
 const FORM_BASE_URL = process.env.FORM_BASE_URL || "http://localhost:5174";
 
@@ -164,9 +157,8 @@ export const resendNotification = async (req, res) => {
 };
 
 export const deleteEmailQueue = async (req, res) => {
+  const { id } = req.params;
   try {
-    const { id } = req.params;
-
     const result = await pool.query(
       "DELETE FROM email_queue WHERE id = $1 RETURNING id",
       [id],
@@ -453,9 +445,8 @@ export const resendInvoiceNotification = async (req, res) => {
 };
 
 export const deleteInvoiceEmailQueue = async (req, res) => {
+  const { id } = req.params;
   try {
-    const { id } = req.params;
-
     const result = await pool.query(
       "DELETE FROM invoice_email_queue WHERE id = $1 RETURNING id",
       [id],

@@ -1,6 +1,6 @@
 import pool from "../../db/pool.js";
-import { getEffectivePermissions } from "../../services/getEffectivePermissions.js";
-import logger from "../../services/logger.js";
+import { getEffectivePermissions } from "../../services/auth/getEffectivePermissions.js";
+import logger from "../../lib/logger.js";
 
 export async function getMyPermissions(req, res) {
   try {

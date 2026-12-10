@@ -10,23 +10,23 @@ import swaggerUi from "swagger-ui-express";
 
 import authRoutes from "./modules/auth/auth.routes.js";
 import customerRoutes from "./modules/customers/customer.routes.js";
-import vendorRoutes from "./modules/vendors/vendorRoutes.js";
+import vendorRoutes from "./modules/vendors/vendor.routes.js";
 import containerRoutes from "./modules/containers/container.routes.js";
-import orderRoutes from "./modules/orders/orderRoutes.js";
-import consignmentRoutes from "./modules/consignment/consignment.routes.js";
+import orderRoutes from "./modules/orders/order.routes.js";
+import consignmentRoutes from "./modules/consignments/consignment.routes.js";
 import optionsRoutes from "./modules/options/options.routes.js";
-import monitorRoutes from "./modules/monitoring/monitorRoutes.js";
-import internalRoutes from "./modules/intenral/internal.route.js";
-import notificationRoutes from "./modules/notifications/notification.route.js";
-import kycRoutes from "./modules/kyc/kyc.route.js";
+import monitorRoutes from "./modules/monitoring/monitor.routes.js";
+import internalRoutes from "./modules/internal/internal.routes.js";
+import notificationRoutes from "./modules/notifications/notification.routes.js";
+import kycRoutes from "./modules/kyc/kyc.routes.js";
 import bookingRoutes from "./modules/booking-confirmation/booking.routes.js";
-import invoiceRoutes from "./modules/invoices/invoice.route.js";
-import deliveryRoutes from "./modules/deliveries/delivery.route.js";
-import storageRoutes from "./modules/storage/storage.route.js";
-import dropOffRoutes from "./modules/drop-offs/drop-off.route.js";
-import addressRoutes from "./modules/address/address.route.js";
+import invoiceRoutes from "./modules/invoices/invoice.routes.js";
+import deliveryRoutes from "./modules/deliveries/delivery.routes.js";
+import storageRoutes from "./modules/storage/storage.routes.js";
+import dropOffRoutes from "./modules/drop-offs/drop-off.routes.js";
+import addressRoutes from "./modules/address/address.routes.js";
 import zohoInvoiceRoutes from "./modules/zoho-invoices/zoho-invoice.routes.js";
-import etaMonitorRoutes from "./modules/etaMonitoring/etaMonitor.routes.js";
+import etaMonitorRoutes from "./modules/eta-monitoring/etaMonitor.routes.js";
 import rfdReportRoutes from "./modules/reports/report.routes.js";
 import documentRoutes from "./modules/documents/documents.routes.js";
 
@@ -37,14 +37,7 @@ import {
   notFoundHandler,
 } from "./middleware/errorHandler.js";
 
-import appAuthRoutes from "./modules/mobile-app/auth/auth.route.js";
-import appDashboardRoutes from "./modules/mobile-app/dashboard/dashboard.route.js";
-import appShipmentRoutes from "./modules/mobile-app/shipments/shipment.route.js";
-import appInvoiceRoutes from "./modules/mobile-app/invoices/invoice.route.js";
-import appOptionRoutes from "./modules/mobile-app/options/option.route.js";
-import appMapsRoutes from "./modules/mobile-app/maps/maps.route.js";
-
-import { runEtaMonitor } from "./modules/etaMonitoring/etaMonitor.service.js";
+import { runEtaMonitor } from "./modules/eta-monitoring/etaMonitor.service.js";
 
 dotenv.config();
 
@@ -119,15 +112,16 @@ app.use(
 
 app.use("/auth", authLimiter);
 
-app.use("/api/mobile/auth", authLimiter);
-
 app.use("/api", globalLimiter);
 
 app.use(express.json());
 app.use(cookieParser());
 
 app.use("/", (req, res, next) => {
-  console.log(`${req.method} ${req.path}`);
+  res.on("finish", () => {
+    const tag = res.get("X-Cache") === "HIT" ? " [CACHED]" : "";
+    console.log(`${req.method} ${req.path}${tag}`);
+  });
   next();
 });
 
@@ -196,98 +190,6 @@ app.use("/api/zoho-invoice", zohoInvoiceRoutes);
 app.use("/api/eta-monitor", etaMonitorRoutes);
 app.use("/api/reports", rfdReportRoutes);
 app.use("/api/signing", documentRoutes);
-
-// ==========================================
-// MOBILE APP ROUTES
-// ==========================================
-
-app.use("/api/mobile/auth", appAuthRoutes);
-app.use("/api/mobile/dashboard", appDashboardRoutes);
-app.use("/api/mobile/shipments", appShipmentRoutes);
-app.use("/api/mobile/invoices", appInvoiceRoutes);
-app.use("/api/mobile/options", appOptionRoutes);
-app.use("/api/mobile/maps", appMapsRoutes);
-
-// ==========================================
-// N-GENIUS PAYMENT REDIRECT
-// ==========================================
-
-app.get("/api/mobile/payments/ngenius/redirect", (req, res) => {
-  res.send(`
-    <!DOCTYPE html>
-    <html>
-    <head>
-    <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <style>
-      body {
-        margin: 0;
-        height: 100vh;
-        display: flex;
-        align-items: center;
-        justify-content: center;
-        background: #0d6c6a;
-        font-family: -apple-system, sans-serif;
-      }
-      .card {
-        text-align: center;
-        animation: fadeUp 0.5s ease-out;
-      }
-      .check {
-        width: 72px;
-        height: 72px;
-        border-radius: 50%;
-        background: #fff;
-        display: flex;
-        align-items: center;
-        justify-content: center;
-        margin: 0 auto 20px;
-        animation: pop 0.4s ease-out 0.1s both;
-      }
-      .check svg {
-        width: 36px;
-        height: 36px;
-        stroke: #0d6c6a;
-        stroke-width: 3;
-        fill: none;
-        stroke-dasharray: 48;
-        stroke-dashoffset: 48;
-        animation: draw 0.4s ease-out 0.4s forwards;
-      }
-      h1 {
-        color: #fff;
-        font-size: 20px;
-        margin: 0;
-      }
-      p {
-        color: rgba(255,255,255,0.8);
-        font-size: 14px;
-        margin-top: 8px;
-      }
-      @keyframes fadeUp {
-        from { opacity: 0; transform: translateY(12px); }
-        to { opacity: 1; transform: translateY(0); }
-      }
-      @keyframes pop {
-        from { transform: scale(0); }
-        to { transform: scale(1); }
-      }
-      @keyframes draw {
-        to { stroke-dashoffset: 0; }
-      }
-    </style>
-    </head>
-    <body>
-      <div class="card">
-        <div class="check">
-          <svg viewBox="0 0 24 24"><polyline points="4,13 9,18 20,6"/></svg>
-        </div>
-        <h1>Payment Processed</h1>
-        <p>You can close this window</p>
-      </div>
-    </body>
-    </html>
-  `);
-});
 
 app.use("/uploads", express.static(path.join(process.cwd(), "uploads")));
 

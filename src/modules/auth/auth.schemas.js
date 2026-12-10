@@ -2,13 +2,6 @@
  * @swagger
  * components:
  *   schemas:
- *     RegisterRequest:
- *       type: object
- *       required: [email, password, name]
- *       properties:
- *         email: { type: string, format: email }
- *         password: { type: string, format: password }
- *         name: { type: string }
  *     LoginRequest:
  *       type: object
  *       required: [email, password]

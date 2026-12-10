@@ -1,8 +1,7 @@
 import axios from "axios";
-import crypto from "crypto";
 import pool from "../../db/pool.js";
-import logger from "../../services/logger.js";
-import { getZohoAccessToken } from "../../services/getZohoAccessToken.js";
+import logger from "../../lib/logger.js";
+import { getZohoAccessToken } from "../../services/zoho/getZohoAccessToken.js";
 import {
   getBooksBaseUrl,
   UPSERT_SQL,
@@ -24,11 +23,6 @@ const PARTY_SQL = {
   sender: `SELECT sender_name AS name FROM senders WHERE sender_ref = $1 AND order_id = $2 LIMIT 1`,
 };
 
-const normalize = (v) =>
-  String(v ?? "")
-    .trim()
-    .toLowerCase();
-
 const normalizeName = (v) =>
   String(v ?? "")
     .toLowerCase()
@@ -37,13 +31,6 @@ const normalizeName = (v) =>
     .trim()
     .replace(/^(mr|mrs|ms|miss|dr|eng|sir|madam)\b\s*/, "")
     .trim();
-
-const ZOHO_DESCRIPTIONS = {
-  delivery: "Delivery Charges",
-  storage: "Storage Charges",
-  dropoff: "Drop-off Pickup Charges",
-  overstayed: "Cargo Overstay Charges",
-};
 
 const EMPTY_CONTEXT = {
   orderNumber: null,
@@ -154,118 +141,6 @@ export const getZohoDueContext = async ({ type, itemRef, customerRef }) => {
       balance: m.balance,
     })),
   };
-};
-
-export const uploadInvoiceToZoho = async ({
-  type,
-  table,
-  localId,
-  invoiceId,
-  context,
-  rate,
-  quantity = 1,
-  taxPercent = 0,
-  discount = 0,
-}) => {
-  if (!context.customerId) {
-    await pool.query(
-      `UPDATE ${table} SET zoho_sync_status = 'skipped' WHERE id = $1`,
-      [localId],
-    );
-    logger.warn("Zoho upload skipped: no Zoho customer found", {
-      invoiceId,
-      orderNumber: context.orderNumber,
-    });
-    return;
-  }
-
-  try {
-    const token = await getZohoAccessToken();
-    const today = new Date().toISOString().slice(0, 10);
-    const description = ZOHO_DESCRIPTIONS[type];
-
-    const body = {
-      customer_id: context.customerId,
-      date: today,
-      reference_number: invoiceId,
-      line_items: [
-        {
-          name: description,
-          description,
-          rate,
-          quantity: quantity || 1,
-          ...(taxPercent > 0 && process.env.ZOHO_TAX_ID
-            ? { tax_id: process.env.ZOHO_TAX_ID }
-            : {}),
-        },
-      ],
-      custom_fields: [
-        {
-          customfield_id: process.env.ZOHO_ORDER_NUMBER_FIELD_ID,
-          value: context.orderNumber,
-        },
-        {
-          customfield_id: process.env.ZOHO_CONSIGNMENT_FIELD_ID,
-          value:
-            context.consignmentNumber &&
-            toZohoConsignment(context.consignmentNumber),
-        },
-      ].filter((f) => f.customfield_id && f.value),
-      ...(discount > 0 && {
-        discount,
-        discount_type: "entity_level",
-        is_discount_before_tax: true,
-      }),
-    };
-
-    const created = await axios.post(`${getBooksBaseUrl()}/invoices`, body, {
-      headers: zohoHeaders(token),
-      params: zohoParams(),
-    });
-    if (created.data.code !== 0) {
-      throw new Error(created.data.message || "Zoho error");
-    }
-    const z = created.data.invoice;
-
-    await axios.post(
-      `${getBooksBaseUrl()}/invoices/${z.invoice_id}/status/sent`,
-      null,
-      { headers: zohoHeaders(token), params: zohoParams() },
-    );
-
-    await pool.query(UPSERT_SQL, [
-      z.invoice_id,
-      z.invoice_number,
-      z.customer_id,
-      z.customer_name,
-      z.reference_number,
-      "sent",
-      z.date || today,
-      z.due_date || null,
-      z.currency_code,
-      z.total ?? 0,
-      z.balance ?? z.total ?? 0,
-      context.orderNumber,
-      context.consignmentNumber,
-      z.last_modified_time || null,
-    ]);
-
-    await pool.query(
-      `UPDATE ${table}
-          SET zoho_invoice_id = $1, zoho_sync_status = 'synced'
-        WHERE id = $2`,
-      [z.invoice_id, localId],
-    );
-  } catch (err) {
-    logger.error("Failed to upload invoice to Zoho", {
-      invoiceId,
-      err: err.response?.data || err.message,
-    });
-    await pool.query(
-      `UPDATE ${table} SET zoho_sync_status = 'failed' WHERE id = $1`,
-      [localId],
-    );
-  }
 };
 
 export const uploadConsignmentInvoicesToZoho = async ({
@@ -489,27 +364,6 @@ export const uploadConsignmentInvoicesToZoho = async ({
   }
 
   return result;
-};
-
-export const fetchLatestZohoInvoiceNumber = async (token) => {
-  const { data } = await axios.get(`${getBooksBaseUrl()}/invoices`, {
-    headers: zohoHeaders(token),
-    params: {
-      ...zohoParams(),
-      invoice_number_startswith: "INV-",
-      sort_column: "created_time",
-      sort_order: "D",
-      per_page: 25,
-    },
-  });
-  return Math.max(
-    0,
-    ...(data.invoices || [])
-      .map(
-        (z) => parseInt(String(z.invoice_number).replace(/\D/g, ""), 10) || 0,
-      )
-      .filter((n) => n < 100000),
-  );
 };
 
 const INVOICE_PAD = 5;

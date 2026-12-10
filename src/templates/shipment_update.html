@@ -99,7 +99,7 @@
         color: #475569;
         font-size: 14px;
         white-space: pre-line;
-      } /* Preserve line breaks for admin multi-line msg */
+      }
       table.info {
         width: 100%;
         border-collapse: collapse;
@@ -161,8 +161,7 @@
   </head>
   <body style="padding: 16px">
     <div class="wrap">
-      <!-- Header -->
-      <div class="logo-bar">
+            <div class="logo-bar">
         <img
           class="logo"
           src="https://royalgulfshipping.com/wp-content/uploads/2025/09/royalgulflogo-1.jpeg"
@@ -175,26 +174,21 @@
       </div>
       <hr class="accent" />
 
-      <!-- Tag + Content -->
-      <div class="tag-row">
+            <div class="tag-row">
         <div class="tag">&#128276; Shipment Update</div>
-        <!-- 🔔 -->
-        <div class="content">
+                <div class="content">
           <h2 class="title">Your shipment status has changed</h2>
           <p>Dear Customer,</p>
           <p>
             We’re pleased to inform you that your shipment has a new update.
           </p>
 
-          <!-- Status block -->
-          <div class="status">
+                    <div class="status">
             <div class="label">&#128674; <?= statusLabel ?></div>
-            <!-- 🚢 -->
-            <div class="msg"><?= statusMsg ?></div>
+                        <div class="msg"><?= statusMsg ?></div>
           </div>
 
-          <!-- Progress mini-bar -->
-          <div
+                    <div
             style="
               display: flex;
               justify-content: center;
@@ -229,8 +223,7 @@
             ></div>
           </div>
 
-          <!-- Shipment details -->
-          <table class="info" role="presentation">
+                    <table class="info" role="presentation">
             <tr>
               <td>Tracking ID</td>
               <td>
@@ -255,8 +248,7 @@
             </tr>
           </table>
 
-          <!-- CTA Button (moved outside table for proper structure) -->
-          <a
+                    <a
             class="cta"
             href="<?= trackLink ?>"
             target="_blank"
@@ -276,8 +268,7 @@
         </div>
       </div>
 
-      <!-- Footer -->
-      <div class="foot">
+            <div class="foot">
         © <?= currentYear ?> Royal Gulf Shipping &amp; Logistics LLC — All
         rights reserved.<br />
         Need help? Call +971 50 9724214 or email

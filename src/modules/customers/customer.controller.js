@@ -3,14 +3,9 @@ import axios from "axios";
 import fs from "fs";
 import FormData from "form-data";
 import crypto from "crypto";
-import path from "path";
-import { getZohoAccessToken } from "../../services/getZohoAccessToken.js";
-import logger from "../../services/logger.js";
+import { getZohoAccessToken } from "../../services/zoho/getZohoAccessToken.js";
+import logger from "../../lib/logger.js";
 
-const ORG_ID = process.env.ZOHO_BOOKS_ORG_ID;
-
-// Turns a Zoho address object (or a legacy JSON string) into plain text.
-// Plain strings are returned as-is. Returns null when there is nothing to store.
 function formatAddress(addr) {
   if (!addr) return null;
   let obj = addr;
@@ -64,7 +59,7 @@ export async function getLastCustomerSync(req, res) {
        LIMIT 1`,
     );
     res.json(rows[0] || null);
-  } catch (err) {
+  } catch {
     res.status(500).json({ error: "Failed to fetch last sync" });
   }
 }
@@ -161,8 +156,6 @@ export async function syncCustomer(req, res) {
   }
 }
 
-// Local-only active/inactive toggle. Does not touch Zoho or modified_time
-// (modified_time is used as the "recent sync" watermark).
 export async function setCustomerStatus(req, res) {
   const { zoho_id } = req.params;
   const { status } = req.body ?? {};
@@ -365,7 +358,6 @@ export async function getCustomers(req, res) {
     let params = [];
 
     if (search.trim() && search !== "All") {
-      // Ignore 'All' for full list
       query += " AND (contact_name ILIKE $1 OR email ILIKE $1)";
       params.push(`%${search.trim()}%`);
     }
@@ -524,30 +516,6 @@ export async function saveContacts(req, res) {
   }
 }
 
-export async function deleteContact(req, res) {
-  const { zoho_id, contact_person_id } = req.params;
-  const token = await getZohoAccessToken();
-
-  try {
-    await axios.delete(
-      `https://www.zohoapis.com/books/v3/contacts/${zoho_id}/contactpersons/${contact_person_id}`,
-      {
-        headers: {
-          Authorization: `Zoho-oauthtoken ${token}`,
-          "Content-Type": "application/json",
-        },
-        params: { organization_id: process.env.ZOHO_BOOKS_ORG_ID },
-      },
-    );
-    res.status(200).json({ message: "Contact deleted successfully" });
-  } catch (err) {
-    console.error("Delete contact failed:", err.response?.data || err.message);
-    res.status(err.response?.status || 500).json({
-      error: err.response?.data?.message || "Failed to delete contact",
-    });
-  }
-}
-
 export async function uploadDocument(req, res) {
   const { zoho_id } = req.body;
   const file = req.file;
@@ -587,7 +555,7 @@ export async function uploadDocument(req, res) {
     formData.append("document_name", file.originalname);
 
     const response = await axios.post(
-      `https://www.zohoapis.com/books/v3/documents`, // Update to .eu or your region
+      `https://www.zohoapis.com/books/v3/documents`,
       formData,
       {
         headers: {
@@ -634,234 +602,6 @@ export async function uploadDocument(req, res) {
   }
 }
 
-export async function getDocuments(req, res) {
-  const { zoho_id } = req.params;
-
-  if (!zoho_id) {
-    console.error("Missing zoho_id in request");
-    return res.status(400).json({ error: "zoho_id is required" });
-  }
-
-  try {
-    const token = await getZohoAccessToken();
-    if (!token) {
-      console.error("Failed to retrieve Zoho access token");
-      throw new Error("Failed to retrieve Zoho access token");
-    }
-
-    const response = await axios.get(
-      `https://www.zohoapis.com/books/v3/documents`,
-      {
-        headers: {
-          Authorization: `Zoho-oauthtoken ${token}`,
-          "Content-Type": "application/json",
-        },
-        params: {
-          organization_id: process.env.ZOHO_BOOKS_ORG_ID,
-          contact_id: zoho_id,
-        },
-      },
-    );
-
-    const documents = (response.data.documents || []).map((doc) => ({
-      document_id: doc.document_id,
-      file_name: doc.file_name,
-      file_type: doc.document_type || "document",
-      file_size_formatted:
-        doc.file_size_formatted || `${(doc.file_size / 1024).toFixed(2)} KB`,
-      uploaded_on_date_formatted: doc.created_time
-        ? new Date(doc.created_time).toLocaleDateString()
-        : new Date().toLocaleDateString(),
-      uploaded_by: doc.uploaded_by || "User",
-    }));
-
-    res.status(200).json(documents);
-  } catch (err) {
-    console.error("Error fetching documents:", {
-      message: err.message,
-      response: err.response?.data,
-      status: err.response?.status,
-      zoho_id,
-    });
-    res.status(err.response?.status || 500).json({
-      error: err.response?.data?.message || "Failed to fetch documents",
-      details: err.response?.data || err.message,
-    });
-  }
-}
-
-export async function updateDocument(req, res) {
-  const { zoho_id, document_id } = req.params;
-  const { document_name } = req.body;
-
-  if (!zoho_id || !document_id || !document_name) {
-    console.error("Missing required parameters", {
-      zoho_id,
-      document_id,
-      document_name,
-    });
-    return res
-      .status(400)
-      .json({ error: "zoho_id, document_id, and document_name are required" });
-  }
-
-  try {
-    const token = await getZohoAccessToken();
-    if (!token) {
-      console.error("Failed to retrieve Zoho access token");
-      throw new Error("Failed to retrieve Zoho access token");
-    }
-
-    const response = await axios.put(
-      `https://www.zohoapis.com/books/v3/documents/${document_id}`, // Update to .eu or your region
-      { document_name },
-      {
-        headers: {
-          Authorization: `Zoho-oauthtoken ${token}`,
-          "Content-Type": "application/json",
-        },
-        params: { organization_id: process.env.ZOHO_BOOKS_ORG_ID },
-      },
-    );
-
-    const document = response.data.document;
-    res.status(200).json({
-      document_id: document.document_id,
-      file_name: document.file_name,
-      file_type: document.document_type || "document",
-      file_size_formatted:
-        document.file_size_formatted ||
-        `${(document.file_size / 1024).toFixed(2)} KB`,
-      uploaded_on_date_formatted: document.created_time
-        ? new Date(document.created_time).toLocaleDateString()
-        : new Date().toLocaleDateString(),
-      uploaded_by: document.uploaded_by || "User",
-    });
-  } catch (err) {
-    console.error("Update document failed:", {
-      message: err.message,
-      response: err.response?.data,
-      status: err.response?.status,
-      zoho_id,
-      document_id,
-    });
-    res.status(err.response?.status || 500).json({
-      error: err.response?.data?.message || "Failed to update document",
-      details: err.response?.data || err.message,
-    });
-  }
-}
-
-export async function downloadDocument(req, res) {
-  const { zoho_id, document_id } = req.params;
-
-  try {
-    const token = await getZohoAccessToken();
-    if (!token) {
-      throw new Error("Failed to retrieve Zoho access token");
-    }
-
-    const response = await axios.get(
-      `https://www.zohoapis.com/books/v3/documents/${document_id}`,
-      {
-        headers: {
-          Authorization: `Zoho-oauthtoken ${token}`,
-          "Content-Type": "application/json",
-        },
-        params: { organization_id: process.env.ZOHO_BOOKS_ORG_ID },
-      },
-    );
-
-    const document = response.data.document;
-    const fileName = document.file_name;
-
-    // Assuming files are retained in uploads folder
-    const filePath = path.join(
-      process.cwd(),
-      "uploads",
-      `${zoho_id}-${fileName}`,
-    );
-    try {
-      await fs.promises.access(filePath, fs.constants.R_OK);
-      res.download(filePath, fileName);
-    } catch (err) {
-      console.error(`File not found: ${filePath}`, err);
-      res.status(404).json({ error: "File not found on server" });
-    }
-  } catch (err) {
-    console.error("Error downloading document:", err);
-    res.status(err.response?.status || 500).json({
-      error: err.response?.data?.message || "Failed to download document",
-      details: err.response?.data || err.message,
-    });
-  }
-}
-
-export async function deleteDocument(req, res) {
-  const { zoho_id, document_id } = req.params;
-
-  if (!zoho_id || !document_id) {
-    console.error("Missing required parameters", { zoho_id, document_id });
-    return res
-      .status(400)
-      .json({ error: "zoho_id and document_id are required" });
-  }
-
-  try {
-    const token = await getZohoAccessToken();
-    if (!token) {
-      console.error("Failed to retrieve Zoho access token");
-      throw new Error("Failed to retrieve Zoho access token");
-    }
-
-    await axios.delete(
-      `https://www.zohoapis.com/books/v3/documents/${document_id}`, // Update to .eu or your region
-      {
-        headers: {
-          Authorization: `Zoho-oauthtoken ${token}`,
-          "Content-Type": "application/json",
-        },
-        params: { organization_id: process.env.ZOHO_BOOKS_ORG_ID },
-      },
-    );
-
-    res.status(200).json({ message: "Document deleted successfully" });
-  } catch (err) {
-    console.error("Delete document failed:", {
-      message: err.message,
-      response: err.response?.data,
-      status: err.response?.status,
-      zoho_id,
-      document_id,
-    });
-    res.status(err.response?.status || 500).json({
-      error: err.response?.data?.message || "Failed to delete document",
-      details: err.response?.data || err.message,
-    });
-  }
-}
-
-function isEmptyAddress(addrObj) {
-  if (!addrObj || typeof addrObj !== "object") return true;
-  const fields = [
-    "attention",
-    "address",
-    "street2",
-    "city",
-    "state_code",
-    "state",
-    "zip",
-    "country",
-    "county",
-    "country_code",
-    "phone",
-    "fax",
-  ];
-  return fields.every(
-    (field) => !addrObj[field] || addrObj[field].trim() === "",
-  );
-}
-
 export async function updateCustomer(req, res) {
   const { zoho_id } = req.params;
   const {
@@ -873,7 +613,6 @@ export async function updateCustomer(req, res) {
     system_notes,
     type,
     status,
-    contact_type: bodyContactType,
   } = req.body;
 
   try {
@@ -907,8 +646,6 @@ export async function updateCustomer(req, res) {
       }
       const plainAddress = formatAddress(address);
       if (plainAddress) {
-        // Full text goes on the main address line; other parts are cleared
-        // so Zoho and the local plain-text address stay consistent.
         payload.billing_address = {
           address: plainAddress,
           street2: "",
@@ -936,7 +673,6 @@ export async function updateCustomer(req, res) {
       }
     }
 
-    // Prefer what the user just typed; otherwise keep the stored value (converted to plain text)
     const addressStr =
       formatAddress(address) || formatAddress(currentCustomer.address);
 
@@ -1001,6 +737,7 @@ export async function updateCustomer(req, res) {
       status: err.response?.status,
     });
 
+    const statusCode = err.response?.status || 500;
     res.status(statusCode).json({
       error: `Failed to update customer: ${err.response?.data?.message || err.message}`,
     });
@@ -1366,3 +1103,11 @@ export async function bulkImportCustomersFromDocs(req, res) {
     return res.status(500).json({ error: "Failed to import customers" });
   }
 }
+
+export {
+  deleteContact,
+  getDocuments,
+  updateDocument,
+  downloadDocument,
+  deleteDocument,
+} from "../../services/zoho/zohoContactDocuments.js";
