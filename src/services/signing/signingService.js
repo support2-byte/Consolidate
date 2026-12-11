@@ -8,15 +8,14 @@ import { generateAndUploadBookingSnapshot } from "../documents/bookingDocSnapsho
 
 const FORM_BASE_URL = process.env.FORM_BASE_URL || "http://localhost:5174";
 
-const ORDERS_CONTROLLER_PATH = "../modules/orders/order.controller.js";
+const ORDERS_CONTROLLER_PATH = "../../modules/orders/order.controller.js";
 
 export const sha256 = (v) =>
   crypto.createHash("sha256").update(String(v)).digest("hex");
 
 const newToken = () => crypto.randomBytes(32).toString("base64url");
 
-const newOtp = () =>
-  String(crypto.randomInt(0, 1000000)).padStart(6, "0");
+const newOtp = () => String(crypto.randomInt(0, 1000000)).padStart(6, "0");
 
 export const hashOtp = (otp, tokenHash) =>
   crypto

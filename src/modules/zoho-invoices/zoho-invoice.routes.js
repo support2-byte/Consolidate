@@ -16,6 +16,10 @@ import {
 } from "./zoho-bill.controller.js";
 import { requireAuth, requireRole } from "../auth/auth.middleware.js";
 import { getFinanceOverview } from "./zoho-finance.controller.js";
+import {
+  getConsignmentBillingReport,
+  getConsignmentBillingReportPdf,
+} from "./zoho-report.controller.js";
 
 const router = express.Router();
 const jobDetailsAccess = requireRole("super admin", "admin");
@@ -36,6 +40,45 @@ router.get(
   requireAuth,
   jobDetailsAccess,
   getFinanceOverview,
+);
+
+/**
+ * @swagger
+ * /api/zoho-invoice/finance/consignment-report:
+ *   get:
+ *     summary: Per-consignment invoice, bill and Zoho sync report
+ *     tags: [Finance]
+ *     security:
+ *       - bearerAuth: []
+ *     parameters:
+ *       - in: query
+ *         name: from
+ *         schema: { type: string, format: date }
+ *       - in: query
+ *         name: to
+ *         schema: { type: string, format: date }
+ *       - in: query
+ *         name: numberFrom
+ *         schema: { type: string }
+ *       - in: query
+ *         name: numberTo
+ *         schema: { type: string }
+ *     responses:
+ *       200:
+ *         description: Summary and one row per consignment
+ */
+router.get(
+  "/finance/consignment-report",
+  requireAuth,
+  jobDetailsAccess,
+  getConsignmentBillingReport,
+);
+
+router.get(
+  "/finance/consignment-report/pdf",
+  requireAuth,
+  jobDetailsAccess,
+  getConsignmentBillingReportPdf,
 );
 
 router.post(

@@ -1,4 +1,5 @@
 import logger from "../../lib/logger.js";
+import { resolvedConsignmentSql } from "./assignedRows.js";
 
 const DELIVERED = "Shipment Delivered";
 const LEVEL_COLUMN = {
@@ -389,11 +390,12 @@ export async function queueStatusEmails(
 
 const SLOTS_CTE = `
   cur AS (
-    SELECT DISTINCT ON (h.detail_id, h.cid, h.consignment_id)
-           h.detail_id, h.cid, h.consignment_id, h.action_type
+    SELECT DISTINCT ON (h.detail_id, h.cid)
+           h.detail_id, h.cid, ${resolvedConsignmentSql("h")} AS consignment_id,
+           h.action_type
       FROM container_assignment_history h
      WHERE h.detail_id = ANY($1::int[])
-     ORDER BY h.detail_id, h.cid, h.consignment_id, h.id DESC
+     ORDER BY h.detail_id, h.cid, h.id DESC
   ),
   slots AS (
     SELECT oi.id AS item_id, a.cid, a.consignment_id
@@ -509,14 +511,14 @@ export async function applyItemStatus(
          )
          LEFT JOIN receivers r ON r.id = oi.receiver_id`,
       [
-        toWrite.map((s) => s.item_id),
+        insertRows.map((s) => s.item_id),
         orderStatus,
         eta,
         createdBy,
         moduleId,
-        toWrite.map((s) => s.cid),
-        toWrite.map((s) => s.consignment_id),
-        toWrite.map((s) => s.cur_status),
+        insertRows.map((s) => s.cid),
+        insertRows.map((s) => s.consignment_id),
+        insertRows.map((s) => s.cur_status),
       ],
     );
   }

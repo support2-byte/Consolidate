@@ -95,10 +95,15 @@ export const renderReportPdf = async (spec, { logoUrl = RGSL_LOGO } = {}) => {
     .font("Helvetica-Bold")
     .fontSize(8.5)
     .fillColor(GREEN)
-    .text("DAILY MANAGEMENT REPORT", M, y + 4, { width: W, align: "right" });
+    .text(spec.kicker || "DAILY MANAGEMENT REPORT", M, y + 4, {
+      width: W,
+      align: "right",
+    });
   doc.font("Helvetica").fontSize(9).fillColor(MUTED);
   doc.text(fmtStamp(spec.generatedAt), M, y + 17, { width: W, align: "right" });
-  doc.text(spec.warehouseLabel, M, y + 30, { width: W, align: "right" });
+  if (spec.warehouseLabel) {
+    doc.text(spec.warehouseLabel, M, y + 30, { width: W, align: "right" });
+  }
   y += 50;
   doc
     .moveTo(M, y)
@@ -228,69 +233,76 @@ export const renderReportPdf = async (spec, { logoUrl = RGSL_LOGO } = {}) => {
       y += rowH;
     });
 
-    if (y + 26 > BOTTOM) {
-      doc.addPage();
-      y = M;
+    if (spec.totalCells) {
+      if (y + 26 > BOTTOM) {
+        doc.addPage();
+        y = M;
+      }
+      doc.rect(M, y, W, 24).fill(HEAD_BG);
+      doc
+        .font("Helvetica-Bold")
+        .fontSize(9)
+        .fillColor(INK)
+        .text(spec.totalLabel, M + PAD, y + 8, {
+          width: 300,
+          lineBreak: false,
+        });
+      let x = M;
+      cols.forEach((c, i) => {
+        const v = spec.totalCells[i];
+        if (v != null)
+          doc.text(v, x + PAD, y + 8, {
+            width: c.w - PAD * 2,
+            align: "right",
+            lineBreak: false,
+          });
+        x += c.w;
+      });
+      y += 24 + 16;
     }
-    doc.rect(M, y, W, 24).fill(HEAD_BG);
-    doc
-      .font("Helvetica-Bold")
-      .fontSize(9)
-      .fillColor(INK)
-      .text(spec.totalLabel, M + PAD, y + 8, { width: 300, lineBreak: false });
-    let x = M;
-    cols.forEach((c, i) => {
-      const v = spec.totalCells[i];
-      if (v != null)
-        doc.text(v, x + PAD, y + 8, {
-          width: c.w - PAD * 2,
+
+    if (spec.box) {
+      const boxW = 270;
+      const boxH = 22 + spec.box.lines.length * 18 + 30;
+      if (y + boxH > BOTTOM) {
+        doc.addPage();
+        y = M;
+      }
+      const bx = M + W - boxW;
+      doc.roundedRect(bx, y, boxW, boxH, 5).lineWidth(0.8).stroke(LINE);
+      doc.rect(bx + 0.4, y + 0.4, boxW - 0.8, 20).fill(ORANGE_BG);
+      doc
+        .font("Helvetica-Bold")
+        .fontSize(9)
+        .fillColor(INK)
+        .text(spec.box.heading, bx + 12, y + 6, { lineBreak: false });
+      let ly = y + 28;
+      spec.box.lines.forEach(([a, b]) => {
+        doc
+          .font("Helvetica")
+          .fontSize(9)
+          .fillColor(INK)
+          .text(a, bx + 12, ly, { lineBreak: false });
+        doc.font("Helvetica-Bold").text(b, bx + 12, ly, {
+          width: boxW - 24,
           align: "right",
           lineBreak: false,
         });
-      x += c.w;
-    });
-    y += 24 + 16;
-
-    const boxW = 270;
-    const boxH = 22 + spec.box.lines.length * 18 + 30;
-    if (y + boxH > BOTTOM) {
-      doc.addPage();
-      y = M;
-    }
-    const bx = M + W - boxW;
-    doc.roundedRect(bx, y, boxW, boxH, 5).lineWidth(0.8).stroke(LINE);
-    doc.rect(bx + 0.4, y + 0.4, boxW - 0.8, 20).fill(ORANGE_BG);
-    doc
-      .font("Helvetica-Bold")
-      .fontSize(9)
-      .fillColor(INK)
-      .text(spec.box.heading, bx + 12, y + 6, { lineBreak: false });
-    let ly = y + 28;
-    spec.box.lines.forEach(([a, b]) => {
+        ly += 18;
+      });
+      doc.rect(bx + 0.4, ly + 1, boxW - 0.8, 27).fill(HEAD_BG);
       doc
-        .font("Helvetica")
-        .fontSize(9)
-        .fillColor(INK)
-        .text(a, bx + 12, ly, { lineBreak: false });
-      doc.font("Helvetica-Bold").text(b, bx + 12, ly, {
+        .font("Helvetica-Bold")
+        .fontSize(12)
+        .fillColor("#21633e")
+        .text(spec.box.grandLabel, bx + 12, ly + 8, { lineBreak: false });
+      doc.text(spec.box.grandValue, bx + 12, ly + 8, {
         width: boxW - 24,
         align: "right",
         lineBreak: false,
       });
-      ly += 18;
-    });
-    doc.rect(bx + 0.4, ly + 1, boxW - 0.8, 27).fill(HEAD_BG);
-    doc
-      .font("Helvetica-Bold")
-      .fontSize(12)
-      .fillColor("#21633e")
-      .text(spec.box.grandLabel, bx + 12, ly + 8, { lineBreak: false });
-    doc.text(spec.box.grandValue, bx + 12, ly + 8, {
-      width: boxW - 24,
-      align: "right",
-      lineBreak: false,
-    });
-    y += boxH + 12;
+      y += boxH + 12;
+    }
   }
 
   doc.font("Helvetica").fontSize(8).fillColor(MUTED);
