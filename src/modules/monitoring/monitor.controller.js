@@ -1,4 +1,3 @@
-// src/modules/monitoring/monitoring.controller.js
 import pool from '../../db/pool.js';
 export async function getSlowQueries(req, res) {
     const client = await pool.connect();

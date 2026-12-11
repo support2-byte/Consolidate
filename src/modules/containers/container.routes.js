@@ -19,8 +19,12 @@ import {
   deleteContainerAttachment,
   getAttachmentSignedUrl,
 } from "./container.controller.js";
+import {
+  getContainerEtaReport,
+  getContainerEtaReportPdf,
+} from "./container-report.controller.js";
 import { handleContainerUpload } from "../../middleware/handleUpload.js";
-import { requireAuth } from "../../modules/auth/auth.middleware.js";
+import { requireAuth } from "../auth/auth.middleware.js";
 
 const router = express.Router();
 
@@ -187,6 +191,21 @@ router.put(
  *                 $ref: '#/components/schemas/Container'
  */
 router.get("/", requireAuth, getAllContainers);
+
+/**
+ * @swagger
+ * /api/containers/report/eta-status:
+ *   get:
+ *     summary: Containers with assignment status, ETA, POL and POD
+ *     tags: [Containers]
+ *     security:
+ *       - bearerAuth: []
+ *     responses:
+ *       200:
+ *         description: Report rows with the status order
+ */
+router.get("/report/eta-status", requireAuth, getContainerEtaReport);
+router.get("/report/eta-status/pdf", requireAuth, getContainerEtaReportPdf);
 
 /**
  * @swagger
@@ -400,6 +419,10 @@ router.delete(
   deleteContainerAttachment,
 );
 
-router.get("/attachments/:attachmentId/signed-url", getAttachmentSignedUrl);
+router.get(
+  "/attachments/:attachmentId/signed-url",
+  requireAuth,
+  getAttachmentSignedUrl,
+);
 
 export default router;

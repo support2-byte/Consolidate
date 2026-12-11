@@ -1,7 +1,7 @@
 import app from "./src/app.js";
-import { startBatchScheduler } from "./src/services/batchRunner.js";
+import { startBatchScheduler } from "./src/services/notifications/batchRunner.js";
 import { startReportScheduler } from "./src/modules/reports/report.scheduler.js";
-import logger from "./src/services/logger.js";
+import logger from "./src/lib/logger.js";
 
 const PORT = process.env.PORT || 5000;
 const isProduction = process.env.NODE_ENV === "production";

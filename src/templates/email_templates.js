@@ -1,14 +1,4 @@
-export const TEMPLATE_BY_EMAIL_TYPE = {
-  order_created: "order_created",
-  order_status_update: "shipment_update",
-  invoice_generated: "invoice_email",
-};
 
-export const KYC_TEMPLATE_BY_COMPANY = {
-  RGSL: "kyc_rgsl",
-  MF: "kyc_mf",
-  CAS: "kyc_cas",
-};
 
 const RGSL_OFFICES = `
 <table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="font-size:11px;color:#64748b;line-height:1.6;">
@@ -197,8 +187,7 @@ const layout = (
 <tr><td align="center">
 <table role="presentation" class="wrap" width="600" cellpadding="0" cellspacing="0" style="max-width:600px;width:100%;background:#ffffff;">
 
-  <!-- Header -->
-  <tr><td style="padding:18px 24px 14px;border-bottom:2px solid ${b.accent};">
+    <tr><td style="padding:18px 24px 14px;border-bottom:2px solid ${b.accent};">
     <table role="presentation" width="100%" cellpadding="0" cellspacing="0"><tr>
       <td align="left" valign="middle">
         <span style="display:inline-block;background:${b.logoBg};border-radius:6px;padding:${b.logoBg === "#ffffff" ? "0" : "8px 12px"};">
@@ -211,8 +200,7 @@ const layout = (
     </tr></table>
   </td></tr>
 
-  <!-- Body -->
-  <tr><td style="padding:24px 24px 8px;">
+    <tr><td style="padding:24px 24px 8px;">
     <h2 style="margin:0 0 8px;font-size:22px;color:${b.accent};">${title}</h2>
     ${subLine ? `<p style="font-size:12px;color:#64748b;margin:0 0 14px;">${subLine}</p>` : ""}
     <p style="font-size:13px;font-weight:bold;color:#0f172a;">Dear <span style="color:${b.green};">{{recipientName}}</span>,</p>
@@ -239,8 +227,7 @@ const layout = (
   ${services}
   ${helpBlock}
 
-  <!-- Footer -->
-  <tr><td style="padding:18px 24px 22px;border-top:1px solid #e5e7eb;">
+    <tr><td style="padding:18px 24px 22px;border-top:1px solid #e5e7eb;">
     ${b.offices}
     <p style="margin:16px 0 0;font-size:10.5px;color:#94a3b8;">${footerNote}</p>
     <p style="margin:6px 0 0;font-size:10.5px;color:#94a3b8;">&copy; {{year}} ${b.copyright}. All rights reserved.</p>

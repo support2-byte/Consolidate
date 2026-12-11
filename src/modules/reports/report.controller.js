@@ -1,14 +1,12 @@
-import logger from "../../services/logger.js";
-import { renderReportHtml } from "../../services/reportTemplate.js";
-import { renderReportPdf } from "../../services/reportPdf.js";
-import { getReportRecipients } from "../../services/reportMailer.js";
+import logger from "../../lib/logger.js";
+import { renderReportHtml } from "../../services/reports/reportTemplate.js";
+import { renderReportPdf } from "../../services/reports/reportPdf.js";
+import { getReportRecipients } from "../../services/reports/reportMailer.js";
 import {
   REPORTS,
   buildSpec,
   enqueueReportEmail,
 } from "./report.queue.service.js";
-
-/* ------------------------------ validation ------------------------------ */
 
 const EMAIL_PATTERN = /^[^\s@,;<>"]+@[^\s@,;<>"]+\.[^\s@,;<>"]+$/;
 const MAX_RECIPIENTS = 25;
@@ -23,7 +21,6 @@ const asList = (v) => [
 
 const parseRecipients = (b) => {
   const to = asList(b.to);
-  // each list is kept exactly as entered (duplicates are removed inside a list only)
   const cc = asList(b.cc);
   const bcc = asList(b.bcc);
   const all = [...new Set([...to, ...cc, ...bcc])];
@@ -36,9 +33,6 @@ const parseRecipients = (b) => {
   return { to, cc, bcc };
 };
 
-/* -------------------------------- handlers ------------------------------ */
-
-// GET  /<report>        -> { report, html, recipients }
 export const previewReport = (key) => async (req, res) => {
   try {
     const { report, spec } = await buildSpec(key);
@@ -56,7 +50,6 @@ export const previewReport = (key) => async (req, res) => {
   }
 };
 
-// GET  /<report>/pdf
 export const pdfReport = (key) => async (req, res) => {
   try {
     const { spec } = await buildSpec(key);
@@ -75,8 +68,6 @@ export const pdfReport = (key) => async (req, res) => {
   }
 };
 
-// POST /send   (admin)  { reports, to, cc, bcc, subject, message }
-// Builds the reports now and stores the e-mail in the queue (not sent yet).
 export const queueReports = async (req, res) => {
   const b = req.body || {};
   const keys = [...new Set(Array.isArray(b.reports) ? b.reports : [])].filter(

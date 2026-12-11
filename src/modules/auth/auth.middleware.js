@@ -1,7 +1,7 @@
 import jwt from "jsonwebtoken";
 import { promisify } from "util";
 import pool from "../../db/pool.js";
-import { getEffectivePermissions } from "../../services/getEffectivePermissions.js";
+import { getEffectivePermissions } from "../../services/auth/getEffectivePermissions.js";
 import { signAccessToken, setAccessCookie } from "./auth.session.js";
 
 const JWT_SECRET = process.env.JWT_SECRET;
@@ -53,16 +53,6 @@ async function getUserRecordCached(userId) {
   const record = rows[0] || null;
   userCache.set(userId, { record, expiresAt: Date.now() + CACHE_TTL_MS });
   return record;
-}
-
-export function invalidatePermissionsCache(userId, roleId) {
-  if (userId && roleId) {
-    permissionsCache.delete(`${userId}:${roleId}`);
-    userCache.delete(userId);
-    return;
-  }
-  permissionsCache.clear();
-  userCache.clear();
 }
 
 function authError(code) {
@@ -135,16 +125,6 @@ export async function requireAuth(req, res, next) {
   }
 }
 
-export async function optionalAuth(req, res, next) {
-  try {
-    req.user = null;
-    await authenticate(req, res);
-  } catch {
-    req.user = null;
-  }
-  next();
-}
-
 export const requirePermission = (...permissions) => {
   return (req, res, next) => {
     if (!req.user) {
@@ -196,36 +176,3 @@ export const requireRole = (...roles) => {
   };
 };
 
-export const requireSelfOrPermission = (paramName, ...permissions) => {
-  return (req, res, next) => {
-    if (!req.user) {
-      return res.status(401).json({
-        success: false,
-        error: "UNAUTHENTICATED",
-      });
-    }
-
-    const targetId = parseInt(req.params[paramName], 10);
-
-    if (req.user.id === targetId) {
-      return next();
-    }
-
-    const userPermissions = req.user.permissions || [];
-
-    const allowed = permissions.some((permission) =>
-      userPermissions.includes(permission),
-    );
-
-    if (!allowed) {
-      return res.status(403).json({
-        success: false,
-        error: "FORBIDDEN",
-        message: "Insufficient permissions",
-        required: permissions,
-      });
-    }
-
-    next();
-  };
-};

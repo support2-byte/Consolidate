@@ -1,63 +1,19 @@
 import pool from "../../db/pool.js";
+import { createItemRequestLookup } from "../../services/orders/itemRequestLookup.js";
 
-export const getItemForDeliveryRequest = async (req, res) => {
-  try {
-    const { itemRef } = req.params;
-
-    const { rows: existing } = await pool.query(
-      `SELECT 1 FROM delivery_requests WHERE shipment_ref = $1 LIMIT 1`,
-      [itemRef],
-    );
-
-    if (existing.length) {
-      return res.json({ success: true, alreadySubmitted: true });
-    }
-
-    const { rows } = await pool.query(
-      `SELECT
-         oi.item_ref,
-         oi.category,
-         oi.subcategory,
-         oi.total_number,
-         oi.weight,
-         oi.receiver_id,
-         r.receiver_ref,
-         r.receiver_name,
-         r.receiver_contact
-       FROM order_items oi
-       LEFT JOIN receivers r ON r.id = oi.receiver_id
-       WHERE oi.item_ref = $1`,
-      [itemRef],
-    );
-
-    if (!rows.length) {
-      return res
-        .status(404)
-        .json({ success: false, message: "Item not found." });
-    }
-
-    const row = rows[0];
-
-    return res.json({
-      success: true,
-      item: {
-        itemRef: row.item_ref,
-        category: row.category,
-        subcategory: row.subcategory,
-        totalNumber: row.total_number,
-        weight: row.weight !== null ? Number(row.weight) : null,
-        receiverRef: row.receiver_ref,
-        receiverName: row.receiver_name,
-        receiverContact: row.receiver_contact,
-      },
-    });
-  } catch (error) {
-    console.error("getItemForDeliveryRequest error:", error);
-    return res
-      .status(500)
-      .json({ success: false, message: "Unable to load item details." });
-  }
-};
+export const getItemForDeliveryRequest = createItemRequestLookup({
+  label: "getItemForDeliveryRequest",
+  requestTable: "delivery_requests",
+  partyIdColumn: "receiver_id",
+  partyTable: "receivers",
+  partyAlias: "r",
+  partyColumns: ["receiver_ref", "receiver_name", "receiver_contact"],
+  mapParty: (row) => ({
+    receiverRef: row.receiver_ref,
+    receiverName: row.receiver_name,
+    receiverContact: row.receiver_contact,
+  }),
+});
 
 export const createDeliveryRequest = async (req, res) => {
   try {

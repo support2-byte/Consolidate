@@ -1,11 +1,11 @@
 import crypto from "crypto";
 import pool from "../../db/pool.js";
-import logger from "../../services/logger.js";
-import { withTransaction } from "../../services/transaction.js";
-import { generateAndUploadBookingSnapshot } from "../../utils/bookingDocSnapshot.js";
-import { generateBookingConfirmationHtml } from "../../documents/bookingConfirmationDoc.js";
-import { fetchOrderAndCompany } from "../../services/fetchOrderAndCompany.js";
-import { generateOtp } from "../../services/generateOtp.js";
+import logger from "../../lib/logger.js";
+import { withTransaction } from "../../lib/transaction.js";
+import { generateAndUploadBookingSnapshot } from "../../services/documents/bookingDocSnapshot.js";
+import { generateBookingConfirmationHtml } from "../../services/documents/bookingConfirmationDoc.js";
+import { fetchOrderAndCompany } from "../../services/orders/fetchOrderAndCompany.js";
+import { generateOtp } from "../../services/auth/generateOtp.js";
 
 const PARTY_TABLES = {
   sender: "booking_confirmation_senders",
@@ -778,7 +778,6 @@ export const getSubmissionDetail = async (req, res) => {
       return res.status(404).json({ error: "Submitter not found" });
     const parent = parentRes.rows[0];
 
-    // no more bc.form_url here — booking row doesn't have that column
     const bookingRes = await pool.query(
       `SELECT bc.mode, row_to_json(c.*) AS company
        FROM booking_confirmations bc
@@ -789,7 +788,7 @@ export const getSubmissionDetail = async (req, res) => {
     const booking = bookingRes.rows[0];
 
     return res.json({
-      formUrl: sub.form_url || null, // ← comes from the submission row now
+      formUrl: sub.form_url || null,
       order: {
         mode: booking.mode,
       },

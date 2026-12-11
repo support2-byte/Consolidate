@@ -2,9 +2,9 @@ import jwt from "jsonwebtoken";
 
 const JWT_SECRET = process.env.JWT_SECRET;
 
-export const IDLE_TIMEOUT_MINUTES = 30;
-export const ACCESS_TOKEN_TTL = `${IDLE_TIMEOUT_MINUTES}m`;
-export const ACCESS_TOKEN_MAX_AGE_MS = IDLE_TIMEOUT_MINUTES * 60 * 1000;
+const IDLE_TIMEOUT_MINUTES = 30;
+const ACCESS_TOKEN_TTL = `${IDLE_TIMEOUT_MINUTES}m`;
+const ACCESS_TOKEN_MAX_AGE_MS = IDLE_TIMEOUT_MINUTES * 60 * 1000;
 
 const COOKIE_OPTIONS = {
   httpOnly: true,
