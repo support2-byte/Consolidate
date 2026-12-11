@@ -49,7 +49,8 @@ const mapAssigns = (rows) =>
 const loadAssigns = async (itemIds) => {
   if (!itemIds.length) return [];
   const { rows } = await pool.query(
-    `SELECT a.detail_id, a.assigned_qty, cm.container_number, cons.consignment_number
+    `SELECT a.detail_id, a.assigned_qty, cm.container_number,
+            COALESCE(cons.consignment_number, lc.consignment_number) AS consignment_number
        FROM (
          SELECT DISTINCT ON (h.detail_id, h.cid)
                 h.detail_id, h.cid, h.consignment_id, h.assigned_qty, h.action_type
@@ -59,6 +60,15 @@ const loadAssigns = async (itemIds) => {
        ) a
        LEFT JOIN container_master cm ON cm.cid = a.cid
        LEFT JOIN consignments cons   ON cons.id = a.consignment_id
+       LEFT JOIN LATERAL (
+         SELECT c2.consignment_number
+           FROM container_consignment_history cch
+           JOIN consignments c2 ON c2.id = cch.consignment_id
+          WHERE a.consignment_id IS NULL
+            AND cch.container_id = a.cid
+          ORDER BY cch.active DESC NULLS LAST, cch.id DESC
+          LIMIT 1
+       ) lc ON TRUE
       WHERE a.action_type = 'ASSIGN'`,
     [itemIds],
   );
