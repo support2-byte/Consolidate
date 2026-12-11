@@ -1,7 +1,7 @@
 import crypto from "crypto";
 import pool from "../../db/pool.js";
-import logger from "../../services/logger.js";
-import { sendKycFormEmail } from "../../services/sendKycEmail.js";
+import logger from "../../lib/logger.js";
+import { sendKycFormEmail } from "../../services/email/sendKycEmail.js";
 
 const KYC_FORM_BASE_URL = process.env.FORM_BASE_URL || "http://localhost:5174";
 

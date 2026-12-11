@@ -5,7 +5,6 @@ import { previewReport, pdfReport, queueReports } from "./report.controller.js";
 const router = express.Router();
 const adminOnly = requireRole("super admin", "admin");
 
-// Reports page (admin): preview / PDF per report, and put the e-mail in the queue
 router.get("/rfd-outstanding", requireAuth, adminOnly, previewReport("rfd"));
 router.get("/rfd-outstanding/pdf", requireAuth, adminOnly, pdfReport("rfd"));
 router.get("/collected", requireAuth, adminOnly, previewReport("collected"));

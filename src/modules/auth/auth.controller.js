@@ -1,65 +1,15 @@
 import bcrypt from "bcryptjs";
 import pool from "../../db/pool.js";
-import { getEffectivePermissions } from "../../services/getEffectivePermissions.js";
-import logger from "../../services/logger.js";
-import { transporter } from "../../middleware/nodeMailer.js";
-import { buildAdminResetRequestEmailHtml } from "../../services/passwordResetEmailHtml.js";
-import { buildPasswordUpdatedEmailHtml } from "../../services/updatePasswordEmail.js";
+import { getEffectivePermissions } from "../../services/auth/getEffectivePermissions.js";
+import logger from "../../lib/logger.js";
+import { transporter } from "../../services/email/nodeMailer.js";
+import { buildAdminResetRequestEmailHtml } from "../../services/email/passwordResetEmailHtml.js";
+import { buildPasswordUpdatedEmailHtml } from "../../services/email/updatePasswordEmail.js";
 import {
   signAccessToken,
   setAccessCookie,
   clearAuthCookies,
 } from "./auth.session.js";
-
-export async function register(req, res) {
-  try {
-    const { email, password, name } = req.body;
-
-    if (!email || !password) {
-      logger.warn("Register attempt with missing fields");
-      return res.status(400).json({
-        success: false,
-        error: "VALIDATION_ERROR",
-        message: "Email and password are required",
-      });
-    }
-
-    const existing = await pool.query("SELECT id FROM users WHERE email = $1", [
-      email,
-    ]);
-
-    if (existing.rows.length > 0) {
-      logger.warn("Register attempt with already-taken email", { email });
-      return res.status(409).json({
-        success: false,
-        error: "EMAIL_TAKEN",
-        message: "An account with this email already exists",
-      });
-    }
-
-    const passwordHash = await bcrypt.hash(password, 12);
-
-    const result = await pool.query(
-      `INSERT INTO users (email, password_hash, name)
-       VALUES ($1, $2, $3)
-       RETURNING id, email, name, role, active, created_at`,
-      [email, passwordHash, name || null],
-    );
-
-    logger.info("User registered", { userId: result.rows[0].id, email });
-
-    return res.status(201).json({
-      success: true,
-      data: result.rows[0],
-    });
-  } catch (err) {
-    logger.error("Register failed", { message: err.message, stack: err.stack });
-    return res.status(500).json({
-      success: false,
-      error: "INTERNAL_ERROR",
-    });
-  }
-}
 
 export async function login(req, res) {
   try {

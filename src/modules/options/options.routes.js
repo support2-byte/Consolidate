@@ -59,57 +59,193 @@ import {
   updateSystemSetting,
   getSystemSettings,
   setThirdPartyStatus,
-} from "./options.controllers.js";
+} from "./options.controller.js";
 import { bugReportUpload, companyUpload } from "../../middleware/upload.js";
-import { requireAuth } from "../../modules/auth/auth.middleware.js";
+import { requireAuth } from "../auth/auth.middleware.js";
+import { cacheRoute, invalidateCache } from "../../middleware/cacheRoute.js";
 
 const router = express.Router();
 
-router.get("/banks", requireAuth, getBanks);
-router.get("/vessels", requireAuth, getVessels);
-router.get("/shipping-lines", requireAuth, getShippingLines);
-router.get("/currencies", requireAuth, getCurrencies);
+router.get("/banks", requireAuth, cacheRoute("banks", 300), getBanks);
+router.get("/vessels", requireAuth, cacheRoute("vessels", 300), getVessels);
+router.get(
+  "/shipping-lines",
+  requireAuth,
+  cacheRoute("vessels", 300),
+  getShippingLines,
+);
+router.get(
+  "/currencies",
+  requireAuth,
+  cacheRoute("vessels", 300),
+  getCurrencies,
+);
 
-router.get("/payment-types/crud", requireAuth, getPaymentTypes);
-router.post("/payment-types", requireAuth, createPaymentType);
-router.put("/payment-types/:id", requireAuth, updatePaymentType);
-router.delete("/payment-types/:id", requireAuth, deletePaymentType);
+router.get(
+  "/payment-types/crud",
+  requireAuth,
+  cacheRoute("payment-types", 300),
+  getPaymentTypes,
+);
+router.post(
+  "/payment-types",
+  requireAuth,
+  invalidateCache("payment-types"),
+  createPaymentType,
+);
+router.put(
+  "/payment-types/:id",
+  requireAuth,
+  invalidateCache("payment-types"),
+  updatePaymentType,
+);
+router.delete(
+  "/payment-types/:id",
+  requireAuth,
+  invalidateCache("payment-types"),
+  deletePaymentType,
+);
 
-router.get("/vessels/crud", requireAuth, getVessels);
-router.post("/vessels", requireAuth, createVessel);
-router.put("/vessels/:id", requireAuth, updateVessel);
-router.delete("/vessels/:id", requireAuth, deleteVessel);
+router.get(
+  "/vessels/crud",
+  requireAuth,
+  cacheRoute("vessels", 300),
+  getVessels,
+);
+router.post("/vessels", requireAuth, invalidateCache("vessels"), createVessel);
+router.put(
+  "/vessels/:id",
+  requireAuth,
+  invalidateCache("vessels"),
+  updateVessel,
+);
+router.delete(
+  "/vessels/:id",
+  requireAuth,
+  invalidateCache("vessels"),
+  deleteVessel,
+);
 
-router.get("/categories/crud", requireAuth, getCategories);
-router.post("/categories", requireAuth, createCategory);
-router.put("/categories/:id", requireAuth, updateCategory);
-router.delete("/categories/:id", requireAuth, deleteCategory);
+router.get(
+  "/categories/crud",
+  requireAuth,
+  cacheRoute("categories", 300),
+  getCategories,
+);
+router.post(
+  "/categories",
+  requireAuth,
+  invalidateCache("categories"),
+  createCategory,
+);
+router.put(
+  "/categories/:id",
+  requireAuth,
+  invalidateCache("categories"),
+  updateCategory,
+);
+router.delete(
+  "/categories/:id",
+  requireAuth,
+  invalidateCache("categories"),
+  deleteCategory,
+);
 
-router.get("/subcategories/crud", requireAuth, getSubcategories);
-router.post("/subcategories", requireAuth, createSubcategory);
-router.put("/subcategories/:id", requireAuth, updateSubcategory);
-router.delete("/subcategories/:id", requireAuth, deleteSubcategory);
+router.get(
+  "/subcategories/crud",
+  requireAuth,
+  cacheRoute("categories", 300),
+  getSubcategories,
+);
+router.post(
+  "/subcategories",
+  requireAuth,
+  invalidateCache("categories"),
+  createSubcategory,
+);
+router.put(
+  "/subcategories/:id",
+  requireAuth,
+  invalidateCache("categories"),
+  updateSubcategory,
+);
+router.delete(
+  "/subcategories/:id",
+  requireAuth,
+  invalidateCache("categories"),
+  deleteSubcategory,
+);
 
-router.get("/places/crud", requireAuth, getPlaces);
-router.post("/places", requireAuth, createPlace);
-router.put("/places/:id", requireAuth, updatePlace);
-router.delete("/places/:id", requireAuth, deletePlace);
+router.get("/places/crud", requireAuth, cacheRoute("places", 300), getPlaces);
+router.post("/places", requireAuth, invalidateCache("places"), createPlace);
+router.put("/places/:id", requireAuth, invalidateCache("places"), updatePlace);
+router.delete(
+  "/places/:id",
+  requireAuth,
+  invalidateCache("places"),
+  deletePlace,
+);
 
-router.get("/thirdParty/crud", requireAuth, getThirdParties);
-router.post("/thirdParty", requireAuth, createThirdParty);
-router.put("/thirdParty/:id", requireAuth, updateThirdParty);
-router.patch("/thirdParty/:id/status", requireAuth, setThirdPartyStatus);
+router.get(
+  "/thirdParty/crud",
+  requireAuth,
+  cacheRoute("third-parties", 300),
+  getThirdParties,
+);
+router.post(
+  "/thirdParty",
+  requireAuth,
+  invalidateCache("third-parties"),
+  createThirdParty,
+);
+router.put(
+  "/thirdParty/:id",
+  requireAuth,
+  invalidateCache("third-parties"),
+  updateThirdParty,
+);
+router.patch(
+  "/thirdParty/:id/status",
+  requireAuth,
+  invalidateCache("third-parties"),
+  setThirdPartyStatus,
+);
 
-router.get("/banks/crud", requireAuth, getBanks);
-router.post("/banks", requireAuth, createBank);
-router.put("/banks/:id", requireAuth, updateBank);
-router.delete("/banks/:id", requireAuth, deleteBank);
+router.get("/banks/crud", requireAuth, cacheRoute("banks", 300), getBanks);
+router.post("/banks", requireAuth, invalidateCache("banks"), createBank);
+router.put("/banks/:id", requireAuth, invalidateCache("banks"), updateBank);
+router.delete("/banks/:id", requireAuth, invalidateCache("banks"), deleteBank);
 
-router.get("/allStatus", requireAuth, getAllStatus);
-router.put("/updateStatus/:id", requireAuth, updateStatus);
-router.put("/toggleSendEmail/:id", requireAuth, toggleSendEmail);
-router.post("/addStatus", requireAuth, addNewStatus);
-router.delete("/deleteStatus/:id", requireAuth, deleteStatus);
+router.get(
+  "/allStatus",
+  requireAuth,
+  cacheRoute("statuses", 300),
+  getAllStatus,
+);
+router.put(
+  "/updateStatus/:id",
+  requireAuth,
+  invalidateCache("statuses"),
+  updateStatus,
+);
+router.put(
+  "/toggleSendEmail/:id",
+  requireAuth,
+  invalidateCache("statuses"),
+  toggleSendEmail,
+);
+router.post(
+  "/addStatus",
+  requireAuth,
+  invalidateCache("statuses"),
+  addNewStatus,
+);
+router.delete(
+  "/deleteStatus/:id",
+  requireAuth,
+  invalidateCache("statuses"),
+  deleteStatus,
+);
 
 router.post(
   "/bug-report",
@@ -129,32 +265,123 @@ router.delete("/bug-report/:id", requireAuth, deleteBugReport);
 router.get("/dashboard", requireAuth, getDashboardData);
 router.get("/modules", requireAuth, getModules);
 
-router.post("/companies", requireAuth, companyUpload, createCompany);
-router.get("/companies", requireAuth, getCompanies);
-router.get("/companies/:id", requireAuth, getCompanies);
-router.put("/companies/:id", requireAuth, companyUpload, updateCompany);
+router.post(
+  "/companies",
+  requireAuth,
+  invalidateCache("companies", "documents", "order-company"),
+  companyUpload,
+  createCompany,
+);
+router.get(
+  "/companies",
+  requireAuth,
+  cacheRoute("companies", 300),
+  getCompanies,
+);
+router.get(
+  "/companies/:id",
+  requireAuth,
+  cacheRoute("companies", 300),
+  getCompanies,
+);
+router.put(
+  "/companies/:id",
+  requireAuth,
+  invalidateCache("companies", "documents", "order-company"),
+  companyUpload,
+  updateCompany,
+);
 
-router.post("/documents", requireAuth, createDocumentTemplate);
-router.get("/documents", requireAuth, getDocumentTemplates);
-router.get("/documents/:id", requireAuth, getDocumentTemplates);
-router.put("/documents/:id", requireAuth, updateDocumentTemplate);
+router.post(
+  "/documents",
+  requireAuth,
+  invalidateCache("documents"),
+  createDocumentTemplate,
+);
+router.get(
+  "/documents",
+  requireAuth,
+  cacheRoute("documents", 300),
+  getDocumentTemplates,
+);
+router.get(
+  "/documents/:id",
+  requireAuth,
+  cacheRoute("documents", 300),
+  getDocumentTemplates,
+);
+router.put(
+  "/documents/:id",
+  requireAuth,
+  invalidateCache("documents"),
+  updateDocumentTemplate,
+);
 
-router.get("/drivers", requireAuth, getDrivers);
-router.post("/drivers", requireAuth, createDriver);
-router.put("/drivers/:id", requireAuth, updateDriver);
-router.delete("/drivers/:id", requireAuth, deleteDriver);
+router.get("/drivers", requireAuth, cacheRoute("drivers", 300), getDrivers);
+router.post("/drivers", requireAuth, invalidateCache("drivers"), createDriver);
+router.put(
+  "/drivers/:id",
+  requireAuth,
+  invalidateCache("drivers"),
+  updateDriver,
+);
+router.delete(
+  "/drivers/:id",
+  requireAuth,
+  invalidateCache("drivers"),
+  deleteDriver,
+);
 
-router.get("/driver-trucks", requireAuth, getDriverTrucks);
-router.post("/driver-trucks", requireAuth, createDriverTruck);
-router.put("/driver-trucks/:id", requireAuth, updateDriverTruck);
-router.delete("/driver-trucks/:id", requireAuth, deleteDriverTruck);
+router.get(
+  "/driver-trucks",
+  requireAuth,
+  cacheRoute("drivers", 30),
+  getDriverTrucks,
+);
+router.post(
+  "/driver-trucks",
+  requireAuth,
+  invalidateCache("drivers"),
+  createDriverTruck,
+);
+router.put(
+  "/driver-trucks/:id",
+  requireAuth,
+  invalidateCache("drivers"),
+  updateDriverTruck,
+);
+router.delete(
+  "/driver-trucks/:id",
+  requireAuth,
+  invalidateCache("drivers"),
+  deleteDriverTruck,
+);
 
-router.get("/system-settings", getSystemSettings);
+router.get(
+  "/system-settings",
+  cacheRoute("system-settings", 300),
+  getSystemSettings,
+);
 
-router.put("/system-settings", requireAuth, updateSystemSetting);
+router.put(
+  "/system-settings",
+  requireAuth,
+  invalidateCache("system-settings"),
+  updateSystemSetting,
+);
 
-router.post("/system-settings", requireAuth, createSystemSetting);
+router.post(
+  "/system-settings",
+  requireAuth,
+  invalidateCache("system-settings"),
+  createSystemSetting,
+);
 
-router.delete("/system-settings/:id", requireAuth, deleteSystemSetting);
+router.delete(
+  "/system-settings/:id",
+  requireAuth,
+  invalidateCache("system-settings"),
+  deleteSystemSetting,
+);
 
 export default router;

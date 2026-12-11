@@ -1,4 +1,4 @@
-import logger from "../services/logger.js";
+import logger from "../lib/logger.js";
 
 const SLOW_QUERY_THRESHOLD_MS = 500;
 

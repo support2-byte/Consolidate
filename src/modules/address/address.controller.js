@@ -1,5 +1,5 @@
 import { Client } from "@googlemaps/google-maps-services-js";
-import logger from "../../services/logger.js";
+import logger from "../../lib/logger.js";
 
 const client = new Client({});
 const KEY = process.env.GOOGLE_MAPS_SERVER_KEY;

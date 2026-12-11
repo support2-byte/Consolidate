@@ -1,7 +1,7 @@
 import axios from "axios";
 import pool from "../../db/pool.js";
-import logger from "../../services/logger.js";
-import { getZohoAccessToken } from "../../services/getZohoAccessToken.js";
+import logger from "../../lib/logger.js";
+import { getZohoAccessToken } from "../../services/zoho/getZohoAccessToken.js";
 import {
   getBooksBaseUrl,
   getConsignmentFormNumbers,
@@ -10,7 +10,6 @@ import {
   syncInvoicesForConsignment,
   syncInvoicesForOrder,
   stripConsignmentPrefix,
-  toZohoConsignment,
   baseOrderNumber,
 } from "./zoho-invoice.controller.js";
 
@@ -111,11 +110,6 @@ const fetchAllZohoBillList = async (
   return all;
 };
 
-// forms: system order form numbers (lowercased) the bills are known to belong to,
-// passed when bills were fetched by consignment. If a bill's Zoho order number
-// doesn't match, we store the system form number as order_number (so the bill
-// shows in every finance tab/page) and flag order_mismatch = true; the UI then
-// shows the consignment number instead of the form number.
 const syncBillRows = async (list, token, syncedBy = null, forms = null) => {
   if (!list.length) return 0;
 
@@ -130,7 +124,6 @@ const syncBillRows = async (list, token, syncedBy = null, forms = null) => {
       !k ||
       k.last_modified_time !== b.last_modified_time ||
       k.exchange_rate == null ||
-      // re-process old rows that were stored with a non-matching order number
       (forms?.length &&
         !k.order_mismatch &&
         !forms.includes(baseOrderNumber(k.order_number)))
@@ -168,12 +161,9 @@ const syncBillRows = async (list, token, syncedBy = null, forms = null) => {
     if (forms?.length) {
       if (!forms.includes(baseOrderNumber(orderNumber))) {
         orderMismatch = true;
-        // single order on this consignment -> store that order's form number
         if (forms.length === 1) orderNumber = forms[0];
       }
     } else if (prev?.order_mismatch) {
-      // general / per-order sync: keep the form number we assigned earlier,
-      // unless Zoho now carries a matching order number
       if (baseOrderNumber(orderNumber) !== baseOrderNumber(prev.order_number)) {
         orderNumber = prev.order_number;
         orderMismatch = true;
@@ -218,21 +208,6 @@ const syncBillRows = async (list, token, syncedBy = null, forms = null) => {
   }
 
   return changed.length;
-};
-
-export const runZohoBillSync = async () => {
-  const token = await getZohoAccessToken();
-  const list = await fetchAllZohoBillList(token);
-  const synced = await syncBillRows(list, token);
-
-  if (list.length > 0) {
-    await pool.query(
-      "DELETE FROM zoho_bills WHERE zoho_bill_id <> ALL($1::text[])",
-      [list.map((b) => b.bill_id)],
-    );
-  }
-
-  return { synced, total: list.length };
 };
 
 const syncBillsForOrder = async (formNo, token, syncedBy = null) => {
@@ -480,8 +455,6 @@ const groupByOrder = (docs) =>
 const counted = (docs) =>
   docs.filter((d) => !EXCLUDED_STATUSES.includes(d.status));
 
-// Amounts shown to users are always in AED. Same conversion as the Finance tab:
-// AED invoices use rate 1, everything else uses the exchange rate stored on the invoice.
 const AED = "AED";
 const aedRate = (d) =>
   d.currency === AED ? 1 : Number(d.exchangeRate) || null;
@@ -544,7 +517,7 @@ const computeReceiverPayments = (receivers, invoices, senderName = "") => {
   );
 };
 
-export const loadPaymentData = async (orderId) => {
+const loadPaymentData = async (orderId) => {
   const [orderRes, recRes, invRes] = await Promise.all([
     pool.query(
       `SELECT o.rgl_booking_number, s.sender_name
@@ -578,13 +551,13 @@ export const loadPaymentData = async (orderId) => {
   };
 };
 
-export const getReceiverPayments = async (orderId, data) => {
+const getReceiverPayments = async (orderId, data) => {
   const d = data === undefined ? await loadPaymentData(orderId) : data;
   if (!d) return null;
   return computeReceiverPayments(d.receivers, d.invoices, d.senderName);
 };
 
-export const getReceiverApprovals = async (orderId) => {
+const getReceiverApprovals = async (orderId) => {
   const { rows } = await pool.query(
     `SELECT id, payment_approved, payment_approved_by,
           payment_approved_by_email, payment_approved_at
@@ -608,45 +581,49 @@ export const getReceiverApprovals = async (orderId) => {
 const countPaid = (map) =>
   Object.values(map || {}).filter((s) => s === "paid").length;
 
-export const getReceiverPaymentMeta = async (orderId, data) => {
+const mapReceiverDocs = async (orderId, data, build) => {
   const d = data === undefined ? await loadPaymentData(orderId) : data;
   if (!d) return {};
   const senderKey = normalizeName(d.senderName);
-  const recRes = { rows: d.receivers };
-  const invRes = { rows: d.invoices };
 
   const byCustomer = {};
-  for (const inv of invRes.rows) {
+  for (const inv of d.invoices) {
     const k = normalizeName(inv.customer);
     (byCustomer[k] = byCustomer[k] || []).push(inv);
   }
 
   return Object.fromEntries(
-    recRes.rows.map((r) => {
+    d.receivers.map((r) => {
       const keys = new Set([normalizeName(r.receiver_name)]);
       if (senderKey) keys.add(senderKey);
       const docs = [...keys].flatMap((k) => byCustomer[k] || []);
-      const live = docs.filter((d) => !EXCLUDED_STATUSES.includes(d.status));
-      const status = paymentStatusOf(docs);
-      const paidDates = live
-        .map((d) => d.paidDate)
-        .filter(Boolean)
-        .sort();
-      const aed = aedAmounts(live);
-      return [
-        r.id,
-        {
-          status,
-          invoiceCount: live.length,
-          currency: AED,
-          total: aed.total,
-          balance: aed.balance,
-          rateMissing: aed.rateMissing,
-          paidDate: status === "paid" ? paidDates.pop() || null : null,
-        },
-      ];
+      return build(r, docs);
     }),
   );
+};
+
+const getReceiverPaymentMeta = async (orderId, data) => {
+  return mapReceiverDocs(orderId, data, (r, docs) => {
+    const live = docs.filter((d) => !EXCLUDED_STATUSES.includes(d.status));
+    const status = paymentStatusOf(docs);
+    const paidDates = live
+      .map((d) => d.paidDate)
+      .filter(Boolean)
+      .sort();
+    const aed = aedAmounts(live);
+    return [
+      r.id,
+      {
+        status,
+        invoiceCount: live.length,
+        currency: AED,
+        total: aed.total,
+        balance: aed.balance,
+        rateMissing: aed.rateMissing,
+        paidDate: status === "paid" ? paidDates.pop() || null : null,
+      },
+    ];
+  });
 };
 
 const partOf = (orderNumber) =>
@@ -657,154 +634,45 @@ const partOf = (orderNumber) =>
       .match(/[a-z]+$/)?.[0] ?? ""
   ).toUpperCase();
 
-const consKey = (v) => stripConsignmentPrefix(v).toLowerCase();
+const getReceiverParts = async (orderId, data) => {
+  return mapReceiverDocs(orderId, data, (r, docs) => {
+    const groups = {};
+    for (const d of docs) (groups[partOf(d.order_number)] ||= []).push(d);
 
-export const getReceiverParts = async (orderId, data) => {
-  const d = data === undefined ? await loadPaymentData(orderId) : data;
-  if (!d) return {};
-  const senderKey = normalizeName(d.senderName);
-  const recRes = { rows: d.receivers };
-  const invRes = { rows: d.invoices };
-
-  const byCustomer = {};
-  for (const inv of invRes.rows) {
-    const k = normalizeName(inv.customer);
-    (byCustomer[k] = byCustomer[k] || []).push(inv);
-  }
-
-  return Object.fromEntries(
-    recRes.rows.map((r) => {
-      const keys = new Set([normalizeName(r.receiver_name)]);
-      if (senderKey) keys.add(senderKey);
-      const docs = [...keys].flatMap((k) => byCustomer[k] || []);
-
-      const groups = {};
-      for (const d of docs) (groups[partOf(d.order_number)] ||= []).push(d);
-
-      const parts = Object.keys(groups)
-        .sort()
-        .map((part) => {
-          const g = groups[part];
-          const live = g.filter((d) => !EXCLUDED_STATUSES.includes(d.status));
-          const paidDates = live
-            .map((d) => d.paidDate)
-            .filter(Boolean)
-            .sort();
-          const status = paymentStatusOf(g);
-          const aed = aedAmounts(live);
-          return {
-            part,
-            status,
-            invoices: live.map((d) => d.number),
-            consignments: [
-              ...new Set(
-                live
-                  .map((d) => stripConsignmentPrefix(d.consignment_number))
-                  .filter(Boolean),
-              ),
-            ],
-            currency: AED,
-            total: aed.total,
-            balance: aed.balance,
-            rateMissing: aed.rateMissing,
-            paidDate: status === "paid" ? paidDates.pop() || null : null,
-          };
-        });
-      return [r.id, parts];
-    }),
-  );
-};
-
-export const itemReleaseState = (
-  parts,
-  itemConsignments,
-  { approved = false, receiverPaid = false } = {},
-) => {
-  if (approved) return { ok: true };
-  if (!(parts || []).some((p) => p.part)) {
-    return receiverPaid
-      ? { ok: true }
-      : { ok: false, reason: "Payment pending" };
-  }
-  const keys = (itemConsignments || []).map(consKey).filter(Boolean);
-  const hit = parts.filter((p) =>
-    (p.consignments || []).some((c) => keys.includes(consKey(c))),
-  );
-  const applicable = hit.length
-    ? hit
-    : parts.filter((p) => !(p.consignments || []).length);
-  if (!applicable.length) {
-    return { ok: false, reason: "No invoice for this shipment yet" };
-  }
-  const bad = applicable.filter((p) => p.status !== "paid");
-  return bad.length
-    ? {
-        ok: false,
-        reason: `Part ${bad.map((p) => p.part || "-").join(", ")} not paid`,
-      }
-    : { ok: true };
-};
-
-export const getUnreleasedItems = async (orderId, orderItemIds) => {
-  const ids = [...new Set((orderItemIds || []).map(Number).filter(Boolean))];
-  if (!ids.length) return [];
-
-  const data = await loadPaymentData(orderId);
-  const [payments, approvals, parts, itemsRes] = await Promise.all([
-    getReceiverPayments(orderId, data),
-    getReceiverApprovals(orderId),
-    getReceiverParts(orderId, data),
-    pool.query(
-      `SELECT oi.id, oi.item_ref, oi.receiver_id,
-              COALESCE(array_agg(DISTINCT cons.consignment_number)
-                FILTER (WHERE cons.consignment_number IS NOT NULL), '{}') AS consignments
-         FROM order_items oi
-         JOIN receivers r ON r.id = oi.receiver_id AND r.order_id = $1
-         LEFT JOIN (
-           SELECT DISTINCT ON (h.detail_id, h.cid)
-                  h.detail_id, h.consignment_id, h.action_type
-             FROM container_assignment_history h
-            WHERE h.detail_id = ANY($2::int[])
-            ORDER BY h.detail_id, h.cid, h.id DESC
-         ) a ON a.detail_id = oi.id AND a.action_type = 'ASSIGN'
-         LEFT JOIN consignments cons ON cons.id = a.consignment_id
-        WHERE oi.id = ANY($2::int[])
-        GROUP BY oi.id, oi.item_ref, oi.receiver_id`,
-      [orderId, ids],
-    ),
-  ]);
-  if (!payments) return null;
-
-  const found = new Map(itemsRes.rows.map((r) => [Number(r.id), r]));
-  const blocked = [];
-  for (const id of ids) {
-    const row = found.get(id);
-    if (!row) {
-      blocked.push({
-        orderItemId: id,
-        itemRef: null,
-        reason: "Item not on this order",
+    const parts = Object.keys(groups)
+      .sort()
+      .map((part) => {
+        const g = groups[part];
+        const live = g.filter((d) => !EXCLUDED_STATUSES.includes(d.status));
+        const paidDates = live
+          .map((d) => d.paidDate)
+          .filter(Boolean)
+          .sort();
+        const status = paymentStatusOf(g);
+        const aed = aedAmounts(live);
+        return {
+          part,
+          status,
+          invoices: live.map((d) => d.number),
+          consignments: [
+            ...new Set(
+              live
+                .map((d) => stripConsignmentPrefix(d.consignment_number))
+                .filter(Boolean),
+            ),
+          ],
+          currency: AED,
+          total: aed.total,
+          balance: aed.balance,
+          rateMissing: aed.rateMissing,
+          paidDate: status === "paid" ? paidDates.pop() || null : null,
+        };
       });
-      continue;
-    }
-    const rid = row.receiver_id;
-    const st = itemReleaseState(parts[rid] || [], row.consignments, {
-      approved: approvals[rid]?.approved === true,
-      receiverPaid: payments[rid] === "paid",
-    });
-    if (!st.ok) {
-      blocked.push({
-        orderItemId: id,
-        itemRef: row.item_ref,
-        receiverId: rid,
-        reason: st.reason,
-      });
-    }
-  }
-  return blocked;
+    return [r.id, parts];
+  });
 };
 
-export const getLastPaymentSync = async (orderId) => {
+const getLastPaymentSync = async (orderId) => {
   const { rows } = await pool.query(
     `SELECT synced_by_email AS "syncedByEmail", status, message,
             invoices_found AS "invoicesFound", invoices_updated AS "invoicesUpdated",
@@ -950,31 +818,41 @@ export const getOrderPaymentStatus = async (req, res) => {
   }
 };
 
-export const refreshOrderPaymentStatus = async (req, res) => {
+const parseOrderId = (req, res) => {
   const orderId = parseInt(req.params.orderId, 10);
   if (isNaN(orderId) || orderId <= 0) {
-    return res
-      .status(400)
-      .json({ success: false, message: "Invalid order ID" });
+    res.status(400).json({ success: false, message: "Invalid order ID" });
+    return null;
   }
-  try {
-    const orderRes = await pool.query(
-      "SELECT rgl_booking_number FROM orders WHERE id = $1",
-      [orderId],
-    );
-    if (!orderRes.rows[0]) {
-      return res
-        .status(404)
-        .json({ success: false, message: "Order not found" });
-    }
+  return orderId;
+};
 
-    const formNo = String(orderRes.rows[0].rgl_booking_number ?? "").trim();
-    if (!formNo) {
-      return res.status(400).json({
-        success: false,
-        message: "Order has no form number to check",
-      });
-    }
+const getOrderFormNo = async (orderId, res, purpose) => {
+  const orderRes = await pool.query(
+    "SELECT rgl_booking_number FROM orders WHERE id = $1",
+    [orderId],
+  );
+  if (!orderRes.rows[0]) {
+    res.status(404).json({ success: false, message: "Order not found" });
+    return null;
+  }
+  const formNo = String(orderRes.rows[0].rgl_booking_number ?? "").trim();
+  if (!formNo) {
+    res.status(400).json({
+      success: false,
+      message: `Order has no form number to ${purpose}`,
+    });
+    return null;
+  }
+  return formNo;
+};
+
+export const refreshOrderPaymentStatus = async (req, res) => {
+  const orderId = parseOrderId(req, res);
+  if (!orderId) return;
+  try {
+    const formNo = await getOrderFormNo(orderId, res, "check");
+    if (!formNo) return;
 
     const paidBefore = countPaid(await getReceiverPayments(orderId));
 
@@ -1379,31 +1257,12 @@ export const getOrderBilling = async (req, res) => {
 };
 
 export const syncOrderBilling = async (req, res) => {
-  const orderId = parseInt(req.params.orderId, 10);
-  if (isNaN(orderId) || orderId <= 0) {
-    return res
-      .status(400)
-      .json({ success: false, message: "Invalid order ID" });
-  }
+  const orderId = parseOrderId(req, res);
+  if (!orderId) return;
 
   try {
-    const orderRes = await pool.query(
-      "SELECT rgl_booking_number FROM orders WHERE id = $1",
-      [orderId],
-    );
-    if (!orderRes.rows[0]) {
-      return res
-        .status(404)
-        .json({ success: false, message: "Order not found" });
-    }
-
-    const formNo = String(orderRes.rows[0].rgl_booking_number ?? "").trim();
-    if (!formNo) {
-      return res.status(400).json({
-        success: false,
-        message: "Order has no form number to sync",
-      });
-    }
+    const formNo = await getOrderFormNo(orderId, res, "sync");
+    if (!formNo) return;
 
     const errors = await syncOrderFromZoho(formNo, req.user?.email ?? null);
 

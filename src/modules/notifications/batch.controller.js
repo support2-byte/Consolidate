@@ -1,7 +1,7 @@
 import pool from "../../db/pool.js";
-import logger from "../../services/logger.js";
-import { QUEUES } from "../../services/queueSenders.js";
-import { triggerBatchTick } from "../../services/batchRunner.js";
+import logger from "../../lib/logger.js";
+import { QUEUES } from "../../services/notifications/queueSenders.js";
+import { triggerBatchTick } from "../../services/notifications/batchRunner.js";
 
 const validKey = (k) => Object.prototype.hasOwnProperty.call(QUEUES, k);
 

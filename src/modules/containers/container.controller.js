@@ -1,14 +1,14 @@
 import pool from "../../db/pool.js";
-import { calculateETA } from "../../services/calculateEta.js";
+import { calculateETA } from "../../services/orders/calculateEta.js";
 import { v2 as cloudinary } from "cloudinary";
-import { withTransaction } from "../../services/transaction.js";
+import { withTransaction } from "../../lib/transaction.js";
 import {
   applyContainerEta,
   applyContainerStatus,
   getActorLabel,
   getStatusRow,
   isStatusLocked as isEtaStatusLocked,
-} from "../../services/statusSync.js";
+} from "../../services/orders/statusSync.js";
 
 cloudinary.config({
   cloud_name: process.env.CLOUDINARY_CLOUD_NAME,
@@ -75,7 +75,6 @@ function validateCocFields({
   return errors;
 }
 
-// Helper for status color mapping (for dynamic options)
 function getStatusColor(status) {
   const colors = {
     Available: "success",
@@ -95,10 +94,6 @@ function getStatusColor(status) {
 
 export async function getStatuses(req, res) {
   try {
-    // Updated SQL query aligned with client status flow
-    // Derives based on availability, with precedence for job lifecycle statuses
-    // Defaults to 'Available' if no matching status
-    // Removed hire-date specific logic (Hired/Occupied) as per client flow
     const query = `
       SELECT DISTINCT derived_status AS value, derived_status AS label 
       FROM (
@@ -127,7 +122,6 @@ export async function getStatuses(req, res) {
       color: getStatusColor(row.value),
     }));
 
-    //     // Hardcode full list if query returns < 5 (or always, for consistency)
     if (statuses.length < 5) {
       statuses = [
         {
@@ -177,12 +171,9 @@ export async function getStatuses(req, res) {
           label: "Cleared",
           color: getStatusColor("Cleared"),
         },
-
-        // Add more if needed
       ];
     }
 
-    // Remove duplicates if mixing dynamic + hardcoded
     statuses = statuses.filter(
       (s, index, self) => index === self.findIndex((t) => t.value === s.value),
     );
@@ -228,7 +219,6 @@ export async function getSizes(req, res) {
 
 export async function getTypes(req, res) {
   try {
-    // Hardcode the full list to match frontend options
     const types = [
       { value: "RF", label: "RF" },
       { value: "HC", label: "HC" },
@@ -381,26 +371,7 @@ export async function createContainer(req, res) {
     const masterResult = await client.query(masterQuery, masterValues);
     const cid = masterResult.rows[0].cid;
 
-    if (req.files?.length) {
-      const fileRows = req.files.map((f) => [
-        cid,
-        f.path,
-        f.filename || f.public_id,
-        f.mimetype?.startsWith("image/") ? "image" : "raw",
-        f.mimetype?.startsWith("image/") ? "upload" : "authenticated",
-        created_by,
-      ]);
-      const values = fileRows
-        .map(
-          (_, i) =>
-            `($${i * 6 + 1}, $${i * 6 + 2}, $${i * 6 + 3}, $${i * 6 + 4}, $${i * 6 + 5}, NOW(), $${i * 6 + 6})`,
-        )
-        .join(",");
-      await client.query(
-        `INSERT INTO container_attachments (container_id, url, public_id, resource_type, delivery_type, created_at, created_by) VALUES ${values}`,
-        fileRows.flat(),
-      );
-    }
+    await insertContainerAttachments(client, cid, req.files, created_by);
 
     await client.query(
       "INSERT INTO container_status (cid, location, availability, status_notes, created_by) VALUES ($1, $2, $3, $4, $5)",
@@ -630,26 +601,7 @@ export async function updateContainer(req, res) {
       );
     }
 
-    if (req.files?.length) {
-      const fileRows = req.files.map((f) => [
-        cid,
-        f.path,
-        f.filename || f.public_id,
-        f.mimetype?.startsWith("image/") ? "image" : "raw",
-        f.mimetype?.startsWith("image/") ? "upload" : "authenticated",
-        created_by,
-      ]);
-      const values = fileRows
-        .map(
-          (_, i) =>
-            `($${i * 6 + 1}, $${i * 6 + 2}, $${i * 6 + 3}, $${i * 6 + 4}, $${i * 6 + 5}, NOW(), $${i * 6 + 6})`,
-        )
-        .join(",");
-      await client.query(
-        `INSERT INTO container_attachments (container_id, url, public_id, resource_type, delivery_type, created_at, created_by) VALUES ${values}`,
-        fileRows.flat(),
-      );
-    }
+    await insertContainerAttachments(client, cid, req.files, created_by);
 
     await client.query("COMMIT");
 
@@ -668,6 +620,28 @@ export async function updateContainer(req, res) {
     if (client) client.release();
   }
 }
+
+const insertContainerAttachments = async (client, cid, files, created_by) => {
+  if (!files?.length) return;
+  const fileRows = files.map((f) => [
+    cid,
+    f.path,
+    f.filename || f.public_id,
+    f.mimetype?.startsWith("image/") ? "image" : "raw",
+    f.mimetype?.startsWith("image/") ? "upload" : "authenticated",
+    created_by,
+  ]);
+  const values = fileRows
+    .map(
+      (_, i) =>
+        `($${i * 6 + 1}, $${i * 6 + 2}, $${i * 6 + 3}, $${i * 6 + 4}, $${i * 6 + 5}, NOW(), $${i * 6 + 6})`,
+    )
+    .join(",");
+  await client.query(
+    `INSERT INTO container_attachments (container_id, url, public_id, resource_type, delivery_type, created_at, created_by) VALUES ${values}`,
+    fileRows.flat(),
+  );
+};
 
 export const getAllContainers = async (req, res) => {
   try {

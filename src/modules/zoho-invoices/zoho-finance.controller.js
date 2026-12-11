@@ -1,5 +1,5 @@
 import pool from "../../db/pool.js";
-import logger from "../../services/logger.js";
+import logger from "../../lib/logger.js";
 
 const DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
 const BASE_CURRENCY = "AED";
@@ -73,7 +73,6 @@ SELECT zoho_bill_id AS id, bill_number AS number,
    AND ($3::date IS NULL OR bill_date <= $3::date)
  ORDER BY bill_date, id`;
 
-// Same conversion as getOrderBilling
 const withAed = ({ k, ...d }) => {
   const rate =
     d.currency === BASE_CURRENCY ? 1 : Number(d.exchangeRate) || null;

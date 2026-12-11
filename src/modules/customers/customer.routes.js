@@ -165,8 +165,6 @@ router.put("/:zoho_id", requireAuth, updateCustomer);
  */
 router.delete("/:zoho_id", requireAuth, deleteCustomer);
 
-// Contact routes
-
 /**
  * @swagger
  * /api/customers/{zoho_id}/contacts:
@@ -229,8 +227,6 @@ router.delete(
   deleteContact,
 );
 
-// Document routes
-
 /**
  * @swagger
  * /api/customers/{zoho_id}/documents:
@@ -266,7 +262,12 @@ router.delete(
  *       404:
  *         description: Customer not found
  */
-router.post("/:zoho_id/documents", upload.single("file"), uploadDocument);
+router.post(
+  "/:zoho_id/documents",
+  requireAuth,
+  upload.single("file"),
+  uploadDocument,
+);
 
 /**
  * @swagger

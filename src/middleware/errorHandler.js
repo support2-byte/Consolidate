@@ -1,4 +1,4 @@
-import logger from "../services/logger.js";
+import logger from "../lib/logger.js";
 
 export const globalErrorHandler = (err, req, res, next) => {
   logger.error("Unhandled error", {
