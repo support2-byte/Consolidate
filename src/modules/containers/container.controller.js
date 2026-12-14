@@ -893,11 +893,8 @@ export async function getUsageHistory(req, res) {
         LEFT JOIN orders o 
           ON cah.order_id = o.id 
           AND o.status != 'Cancelled'
-        LEFT JOIN container_consignment_history cch
-          ON cch.consignment_id = cah.consignment_id
-          AND cch.container_id = cah.cid
         LEFT JOIN consignments con
-          ON con.id = cch.consignment_id
+          ON con.id = cah.consignment_id
         LEFT JOIN order_items oi ON oi.id = cah.detail_id
         WHERE cah.cid = $1
           AND con.id IS NOT NULL
@@ -1405,6 +1402,7 @@ export async function getUnassignedOrders(req, res) {
       WHERE cah.cid = $1
         AND o.id IS NOT NULL
         AND cah.assigned_qty > 0
+        AND cah.consignment_id IS NULL
         AND NOT EXISTS (
           SELECT 1 FROM consignments c
           WHERE c.orders @> to_jsonb(cah.order_id)

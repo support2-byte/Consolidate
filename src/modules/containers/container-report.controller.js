@@ -22,7 +22,7 @@ asg AS (
         to_char(l.created_at AT TIME ZONE 'Asia/Karachi', 'YYYY-MM-DD') AS assigned_on
     FROM latest l
     JOIN orders o ON o.id = l.order_id AND o.status IS DISTINCT FROM 'Cancelled'
-   WHERE l.action_type = 'ASSIGN' AND l.assigned_qty > 0
+   WHERE l.action_type = 'ASSIGN' AND l.assigned_qty > 0 AND l.detail_id IS NOT NULL
 ),
 legs AS (
   SELECT a.cid,
@@ -38,7 +38,9 @@ legs AS (
            'Destination Depot'
          ) AS pod,
          c.consignment_number AS consignment,
-         SUM(a.assigned_qty)::int AS boxes
+         a.assigned_on,
+         SUM(a.assigned_qty)::int AS boxes,
+         array_agg(DISTINCT a.order_id) AS order_ids
     FROM asg a
     JOIN container_master cm ON cm.cid = a.cid
     JOIN orders o ON o.id = a.order_id
@@ -46,14 +48,15 @@ legs AS (
     LEFT JOIN places pd ON pd.id::text = o.final_destination::text
     LEFT JOIN places pdl ON pdl.id::text = o.place_of_delivery::text
     LEFT JOIN consignments c ON c.id = a.consignment_id
-   GROUP BY a.cid, 2, 3, 4
+   GROUP BY a.cid, 2, 3, 4, a.assigned_on
 ),
 agg AS (
   SELECT cid,
          jsonb_agg(
            jsonb_build_object(
-             'pol', pol, 'pod', pod, 'consignment', consignment, 'boxes', boxes
-           ) ORDER BY pol, pod, consignment NULLS LAST
+             'pol', pol, 'pod', pod, 'consignment', consignment,
+             'assignedOn', assigned_on, 'boxes', boxes, 'orderIds', order_ids
+           ) ORDER BY pol, pod, consignment NULLS LAST, assigned_on
          ) AS routes
     FROM legs
    GROUP BY cid
@@ -62,8 +65,7 @@ tot AS (
   SELECT cid,
          COUNT(DISTINCT order_id)::int AS orders,
          COUNT(DISTINCT detail_id)::int AS items,
-         SUM(assigned_qty)::int AS boxes,
-         array_agg(DISTINCT assigned_on) AS assigned_dates
+         SUM(assigned_qty)::int AS boxes
     FROM asg
    GROUP BY cid
 )
@@ -76,9 +78,7 @@ SELECT cm.cid,
        agg.routes,
        tot.orders,
        tot.items,
-       tot.boxes,
-       tot.boxes,
-       tot.assigned_dates AS "assignedDates"
+       tot.boxes
   FROM agg
   JOIN tot ON tot.cid = agg.cid
   JOIN container_master cm ON cm.cid = agg.cid
