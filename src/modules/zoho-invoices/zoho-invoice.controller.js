@@ -2,6 +2,7 @@ import axios from "axios";
 import { getZohoAccessToken } from "../../services/zoho/getZohoAccessToken.js";
 import logger from "../../lib/logger.js";
 import pool from "../../db/pool.js";
+import { resolvedConsignmentSql } from "../../services/orders/assignedRows.js";
 
 const CUSTOM_FIELD_LABELS = {
   orderNumber: "Order Number",
@@ -368,13 +369,22 @@ const runZohoSync = async () => {
   return { synced, total: list.length };
 };
 
+export const LATEST_ASSIGNMENTS_SQL = `
+  SELECT DISTINCT ON (h.detail_id, h.cid)
+         h.order_id, h.assigned_qty, h.action_type,
+         ${resolvedConsignmentSql("h")} AS consignment_id
+    FROM container_assignment_history h
+   ORDER BY h.detail_id, h.cid, h.id DESC`;
+
 export const getConsignmentFormNumbers = async (consignmentNumber) => {
   const { rows } = await pool.query(
     `SELECT DISTINCT btrim(o.rgl_booking_number) AS form_no
-       FROM container_assignment_history h
-       JOIN consignments c ON c.id = h.consignment_id
-       JOIN orders o ON o.id = h.order_id
-      WHERE lower(btrim(c.consignment_number)) = lower($1)
+       FROM (${LATEST_ASSIGNMENTS_SQL}) l
+       JOIN consignments c ON c.id = l.consignment_id
+       JOIN orders o ON o.id = l.order_id
+      WHERE lower(regexp_replace(btrim(c.consignment_number), '^c(?=\\d)', '', 'i')) = lower($1)
+        AND l.action_type = 'ASSIGN'
+        AND l.assigned_qty > 0
         AND btrim(COALESCE(o.rgl_booking_number, '')) <> ''`,
     [stripConsignmentPrefix(consignmentNumber)],
   );

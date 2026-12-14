@@ -44,25 +44,34 @@ export const readContainerFilters = (q = {}) => ({
     .toLowerCase(),
 });
 
+const inRange = (d, from, to) =>
+  !!d && (!from || d >= from) && (!to || d <= to);
+
+const trimToRange = (r, from, to) => {
+  if (!from && !to) return r;
+  const routes = r.routes.filter((x) => inRange(x.assignedOn, from, to));
+  if (!routes.length) return null;
+  if (routes.length === r.routes.length) return r;
+  return {
+    ...r,
+    routes,
+    boxes: routes.reduce((a, x) => a + x.boxes, 0),
+    orders: new Set(routes.flatMap((x) => x.orderIds)).size,
+  };
+};
+
 export const filterContainerRows = (rows, f) =>
-  rows.filter((r) => {
-    if (f.statuses.length && !f.statuses.includes(r.status)) return false;
-    if (f.pol && !r.routes.some((x) => x.pol === f.pol)) return false;
-    if (f.pod && !r.routes.some((x) => x.pod === f.pod)) return false;
-    if (
-      (f.assignedFrom || f.assignedTo) &&
-      !r.assignedDates.some(
-        (d) =>
-          d &&
-          (!f.assignedFrom || d >= f.assignedFrom) &&
-          (!f.assignedTo || d <= f.assignedTo),
-      )
-    )
-      return false;
-    if (f.search && !r.containerNumber.toLowerCase().includes(f.search))
-      return false;
-    return true;
-  });
+  rows
+    .map((r) => trimToRange(r, f.assignedFrom, f.assignedTo))
+    .filter((r) => {
+      if (!r) return false;
+      if (f.statuses.length && !f.statuses.includes(r.status)) return false;
+      if (f.pol && !r.routes.some((x) => x.pol === f.pol)) return false;
+      if (f.pod && !r.routes.some((x) => x.pod === f.pod)) return false;
+      if (f.search && !r.containerNumber.toLowerCase().includes(f.search))
+        return false;
+      return true;
+    });
 
 export const buildContainerEtaSpec = ({
   rows,
@@ -125,7 +134,7 @@ export const buildContainerEtaSpec = ({
         ...(etaNote(r.eta) ? [etaNote(r.eta)] : []),
       ],
       r.routes.map((x) => ({
-        t: `${latin(x.pol)} to ${latin(x.pod)} (${int(x.boxes)} box${x.boxes === 1 ? "" : "es"})${x.consignment ? `  |  Consignment ${x.consignment}` : ""}`,
+        t: `${latin(x.pol)} to ${latin(x.pod)} (${int(x.boxes)} box${x.boxes === 1 ? "" : "es"})${x.consignment ? `  |  Consignment ${x.consignment}` : ""}${x.assignedOn ? `  |  Assigned ${fmtDay(x.assignedOn)}` : ""}`,
       })),
       [{ t: int(r.orders) }],
       [{ t: int(r.boxes), bold: true }],

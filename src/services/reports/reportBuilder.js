@@ -1,8 +1,7 @@
-
-const FREE_STORAGE_DAYS = 3;
+export const FREE_STORAGE_DAYS = 3;
 export const REPORT_TZ = "Asia/Dubai";
 
-const ymd = (v) => {
+export const ymd = (v) => {
   if (!v) return null;
   const d = v instanceof Date ? v : new Date(v);
   if (isNaN(d.getTime())) return null;
@@ -14,7 +13,7 @@ const ymd = (v) => {
   }).format(d);
 };
 
-const dayNumber = (isoDate) => {
+export const dayNumber = (isoDate) => {
   const [y, m, d] = isoDate.split("-").map(Number);
   return Math.round(Date.UTC(y, m - 1, d) / 86400000);
 };
