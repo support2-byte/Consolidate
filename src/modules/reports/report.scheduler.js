@@ -2,6 +2,7 @@ import cron from "node-cron";
 import logger from "../../lib/logger.js";
 import { runDailyReportEmail } from "./report.queue.service.js";
 
+// const SCHEDULE = "*/03 * * * *";
 const SCHEDULE = "0 22 * * *";
 const TIMEZONE = "Asia/Dubai";
 

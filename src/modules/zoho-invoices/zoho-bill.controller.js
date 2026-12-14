@@ -5,6 +5,7 @@ import { getZohoAccessToken } from "../../services/zoho/getZohoAccessToken.js";
 import {
   getBooksBaseUrl,
   getConsignmentFormNumbers,
+  LATEST_ASSIGNMENTS_SQL,
   mapWithLimit,
   withRetry,
   syncInvoicesForConsignment,
@@ -1079,9 +1080,11 @@ export const getConsignmentBilling = async (req, res) => {
 
     const ordersRes = await pool.query(
       `SELECT DISTINCT o.id, o.booking_ref, o.rgl_booking_number
-         FROM container_assignment_history h
-         JOIN orders o ON o.id = h.order_id
-        WHERE h.consignment_id = $1
+         FROM (${LATEST_ASSIGNMENTS_SQL}) l
+         JOIN orders o ON o.id = l.order_id
+        WHERE l.consignment_id = $1
+          AND l.action_type = 'ASSIGN'
+          AND l.assigned_qty > 0
           AND btrim(COALESCE(o.rgl_booking_number, '')) <> ''
         ORDER BY o.id`,
       [consignmentId],
