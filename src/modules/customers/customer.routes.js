@@ -20,6 +20,7 @@ import {
   syncCustomer,
   setCustomerStatus,
 } from "./customer.controller.js";
+import { getCustomerPartyIds } from "./customer-party-ids.controller.js";
 import upload from "../../middleware/upload.js";
 import { requireAuth } from "../auth/auth.middleware.js";
 const router = express.Router();
@@ -295,6 +296,42 @@ router.post(
  *         description: Customer not found
  */
 router.get("/:zoho_id/documents", requireAuth, getDocuments);
+
+/**
+ * @swagger
+ * /api/customers/{zoho_id}/party-ids:
+ *   get:
+ *     summary: Read CNIC, Emirates ID and Passport from the Zoho contact
+ *     tags: [Customers]
+ *     security:
+ *       - cookieAuth: []
+ *     parameters:
+ *       - in: path
+ *         name: zoho_id
+ *         required: true
+ *         schema: { type: string }
+ *     responses:
+ *       200:
+ *         description: Identity fields found in Zoho (empty strings when not set)
+ *         content:
+ *           application/json:
+ *             schema:
+ *               type: object
+ *               properties:
+ *                 success: { type: boolean }
+ *                 linked: { type: boolean }
+ *                 ids:
+ *                   type: object
+ *                   properties:
+ *                     cnic: { type: string }
+ *                     emiratesId: { type: string }
+ *                     passport: { type: string }
+ *       429:
+ *         description: Zoho rate limit reached
+ *       502:
+ *         description: Zoho could not be reached
+ */
+router.get("/:zoho_id/party-ids", requireAuth, getCustomerPartyIds);
 
 /**
  * @swagger
