@@ -24,6 +24,13 @@ import {
   resendReportEmail,
   deleteReportEmail,
 } from "../reports/report.queue.controller.js";
+import {
+  getStorageReminderEmails,
+  getStorageReminderEmail,
+  generateStorageReminders,
+  resendStorageReminderEmail,
+  deleteStorageReminderEmail,
+} from "./storageReminder.controller.js";
 
 const router = express.Router();
 const adminOnly = requireRole("super admin", "admin");
@@ -162,6 +169,29 @@ router.delete(
   requireAuth,
   adminOnly,
   deleteReportEmail,
+);
+
+router.get("/storage-reminder-emails", requireAuth, getStorageReminderEmails);
+router.get(
+  "/storage-reminder-emails/:id",
+  requireAuth,
+  getStorageReminderEmail,
+);
+router.post(
+  "/storage-reminder-emails/generate",
+  requireAuth,
+  adminOnly,
+  generateStorageReminders,
+);
+router.post(
+  "/storage-reminder-emails/:id/resend",
+  requireAuth,
+  resendStorageReminderEmail,
+);
+router.delete(
+  "/storage-reminder-emails/:id/delete",
+  requireAuth,
+  deleteStorageReminderEmail,
 );
 
 router.get("/batch/:queueKey/status", requireAuth, getBatchStatus);
