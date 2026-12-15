@@ -2,6 +2,12 @@ import { calculateETA } from "../../../services/orders/calculateEta.js";
 import crypto from "crypto";
 import pool from "../../../db/pool.js";
 import { withUserAudit } from "../../../middleware/dbAudit.js";
+import {
+  cleanPartyIds,
+  readPartyIds,
+  syncPartyIdsToZoho,
+  validatePartyIds,
+} from "../../../services/orders/partyIds.js";
 
 const ORDER_TRACKING_PREFIX = "RGSL-ORD-";
 
@@ -70,6 +76,22 @@ export function normalizeDate(dateStr) {
   const date = new Date(dateStr);
   return isNaN(date.getTime()) ? null : date.toISOString().split("T")[0];
 }
+
+const parseStorageRate = (value) => {
+  if (value === undefined || value === null || String(value).trim() === "") {
+    return null;
+  }
+  const n = Number(value);
+  return Number.isFinite(n) && n >= 0 ? n : null;
+};
+
+const parseStorageFreeDays = (value) => {
+  if (value === undefined || value === null || String(value).trim() === "") {
+    return null;
+  }
+  const n = parseInt(value, 10);
+  return Number.isFinite(n) && n >= 0 ? n : null;
+};
 
 export async function createOrder(req, res) {
   let client;
@@ -163,6 +185,28 @@ export async function createOrder(req, res) {
       ref: b[`${ownerPrefix}_ref`] || "",
       remarks: b[`${ownerPrefix}_remarks`] || "",
     };
+
+    const ownerIds = readPartyIds(b, ownerPrefix);
+    const partyIdsList = shippingParties.map((p) =>
+      readPartyIds(p, partyPrefix),
+    );
+    const partyLabel = partyPrefix === "sender" ? "Sender" : "Receiver";
+    const idErrors = [
+      ...validatePartyIds(
+        ownerIds,
+        ownerPrefix === "sender" ? "Sender" : "Receiver",
+      ),
+      ...partyIdsList.flatMap((ids, i) =>
+        validatePartyIds(ids, `${partyLabel} ${i + 1}`),
+      ),
+    ];
+    if (idErrors.length) {
+      await client.query("ROLLBACK");
+      return res.status(400).json({
+        error: idErrors.join("; "),
+        details: idErrors,
+      });
+    }
 
     const duplicateCheck = await client.query(
       `
@@ -283,8 +327,9 @@ export async function createOrder(req, res) {
       client,
       `INSERT INTO orders (
         booking_ref, status, rgl_booking_number, place_of_loading, point_of_origin,
-        final_destination, place_of_delivery, order_remarks, attachments, tracking_id
-      ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)
+        final_destination, place_of_delivery, order_remarks, attachments, tracking_id,
+        storage_rate, storage_free_days
+      ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)
       RETURNING id, booking_ref, tracking_id, status, created_at, created_by, updated_by`,
       [
         b.booking_ref,
@@ -297,6 +342,8 @@ export async function createOrder(req, res) {
         b.order_remarks || "",
         JSON.stringify(newAttachments),
         orderTrackingId,
+        parseStorageRate(b.storage_rate),
+        parseStorageFreeDays(b.storage_free_days),
       ],
     );
 
@@ -328,8 +375,9 @@ export async function createOrder(req, res) {
     const senderResult = await client.query(
       `INSERT INTO senders (
         order_id, sender_name, sender_contact, sender_address, sender_email,
-        sender_ref, sender_remarks, sender_type, selected_sender_owner
-      ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)
+        sender_ref, sender_remarks, sender_type, selected_sender_owner,
+        cnic, emirates_id, passport_number
+      ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)
       RETURNING id`,
       [
         orderId,
@@ -341,6 +389,9 @@ export async function createOrder(req, res) {
         owner.remarks,
         b.sender_type || "sender",
         b.selected_sender_owner || "",
+        ownerIds.cnic || null,
+        ownerIds.emiratesId || null,
+        ownerIds.passport || null,
       ],
     );
     const senderId = senderResult.rows[0].id;
@@ -404,8 +455,9 @@ export async function createOrder(req, res) {
           order_id, receiver_name, receiver_contact, receiver_address, receiver_email,
           receiver_marks_and_number, eta, etd, shipping_line,
           consignment_vessel, consignment_number, consignment_marks, consignment_voyage,
-          total_number, total_weight, remarks, containers, status, full_partial, qty_delivered, item_ref, receiver_ref, tracking_id
-        ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22, $23)
+          total_number, total_weight, remarks, containers, status, full_partial, qty_delivered, item_ref, receiver_ref, tracking_id,
+          cnic, emirates_id, passport_number
+        ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24,$25,$26)
         RETURNING id`,
         [
           orderId,
@@ -437,6 +489,9 @@ export async function createOrder(req, res) {
           receiverItemRefs,
           p[`${partyPrefix}_ref`] || p.receiver_ref || p.sender_ref || "",
           receiverTrackingId,
+          partyIdsList[i].cnic || null,
+          partyIdsList[i].emiratesId || null,
+          partyIdsList[i].passport || null,
         ],
       );
 
@@ -699,12 +754,26 @@ export async function createOrder(req, res) {
       }
     }
 
+    const zohoIds = await syncPartyIdsToZoho([
+      { zohoId: owner.ref, ids: ownerIds, label: owner.name || "Owner" },
+      ...shippingParties.map((p, i) => ({
+        zohoId: p[`${partyPrefix}_ref`] || p.receiver_ref || p.sender_ref,
+        ids: partyIdsList[i],
+        label:
+          p[`${partyPrefix}_name`] ||
+          p.receiver_name ||
+          p.sender_name ||
+          `${partyLabel} ${i + 1}`,
+      })),
+    ]);
+
     res.status(201).json({
       success: true,
       order: newOrder,
       tracking: trackingData,
       attachments: newAttachments,
       gatepass: newGatepass,
+      zohoIds,
     });
   } catch (error) {
     console.error("Error processing order:", error);
@@ -842,6 +911,7 @@ export async function updateOrder(req, res) {
     if (hasGatepassChange) hasAnyChange = true;
 
     const receiverIdMap = {};
+    const newPartyZoho = [];
 
     const existingReceiversRes = await client.query(
       `SELECT id, eta::text AS eta, etd::text AS etd
@@ -921,6 +991,25 @@ export async function updateOrder(req, res) {
         }
         receiverId = existingId;
       } else {
+        const newIds = cleanPartyIds({
+          cnic: rec.receiver_cnic || rec.sender_cnic,
+          emiratesId: rec.receiver_emirates_id || rec.sender_emirates_id,
+          passport: rec.receiver_passport || rec.sender_passport,
+        });
+        const newIdErrors = validatePartyIds(newIds, name || `Party ${i + 1}`);
+        if (newIdErrors.length) {
+          await client.query("ROLLBACK");
+          return res.status(400).json({
+            error: newIdErrors.join("; "),
+            details: newIdErrors,
+          });
+        }
+        newPartyZoho.push({
+          zohoId: receiverRef,
+          ids: newIds,
+          label: name || `Party ${i + 1}`,
+        });
+
         const receiverTrackingId = await generateReceiverTrackingId(
           client,
           usedTrackingIds,
@@ -928,8 +1017,9 @@ export async function updateOrder(req, res) {
         const insertRes = await client.query(
           `INSERT INTO receivers (order_id, receiver_name, receiver_contact, receiver_address, 
       receiver_email, receiver_marks_and_number, eta, etd, status, remarks, 
-      full_partial, qty_delivered, shipping_line, containers, tracking_id, receiver_ref, created_at, updated_at)
-     VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,NOW(),NOW()) RETURNING id`,
+      full_partial, qty_delivered, shipping_line, containers, tracking_id, receiver_ref,
+      cnic, emirates_id, passport_number, created_at, updated_at)
+     VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,NOW(),NOW()) RETURNING id`,
           [
             id,
             name,
@@ -947,6 +1037,9 @@ export async function updateOrder(req, res) {
             containersJson,
             receiverTrackingId,
             receiverRef,
+            newIds.cnic || null,
+            newIds.emiratesId || null,
+            newIds.passport || null,
           ],
         );
         receiverId = insertRes.rows[0].id;
@@ -1248,6 +1341,17 @@ export async function updateOrder(req, res) {
       }
     });
 
+    if (updates.storage_rate !== undefined) {
+      ordersSet.push(`storage_rate = $${paramIndex}`);
+      ordersValues.push(parseStorageRate(updates.storage_rate));
+      paramIndex++;
+    }
+    if (updates.storage_free_days !== undefined) {
+      ordersSet.push(`storage_free_days = $${paramIndex}`);
+      ordersValues.push(parseStorageFreeDays(updates.storage_free_days));
+      paramIndex++;
+    }
+
     if (ordersSet.length > 0 || hasAnyChange) {
       ordersSet.push("updated_at = NOW()");
       ordersValues.push(id);
@@ -1274,8 +1378,11 @@ export async function updateOrder(req, res) {
       [id],
     );
 
+    const zohoIds = await syncPartyIdsToZoho(newPartyZoho);
+
     res.status(200).json({
       message: "Order updated successfully",
+      zohoIds,
       order: updatedOrder.rows[0],
       sender: updatedSender.rows[0] || null,
       receivers: updatedReceivers.rows.map((r) => ({

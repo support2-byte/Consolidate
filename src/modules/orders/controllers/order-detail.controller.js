@@ -21,6 +21,7 @@ export async function getOrderById(req, res) {
     const selectFields = [
       "o.*, o.qty_delivered AS order_qty_delivered",
       "s.sender_name, s.sender_contact, s.sender_address, s.sender_email, s.sender_ref, s.sender_remarks, s.sender_type, s.selected_sender_owner",
+      "s.cnic AS sender_cnic, s.emirates_id AS sender_emirates_id, s.passport_number AS sender_passport_number",
       "t.transport_type, t.third_party_transport, t.driver_name, t.driver_contact, t.driver_nic",
       "t.driver_pickup_location, t.truck_number, t.drop_method, t.dropoff_name, t.drop_off_cnic",
       "t.drop_off_mobile, t.plate_no, t.drop_date, t.collection_method, t.collection_scope, t.qty_delivered",
@@ -108,6 +109,7 @@ export async function getOrderById(req, res) {
         COALESCE(r.total_number, 0)::int    AS total_number,
         COALESCE(r.total_weight, 0)::numeric AS total_weight,
         r.receiver_ref, r.remarks, r.containers, r.tracking_id,
+        r.cnic, r.emirates_id, r.passport_number,
         r.status,
         TO_CHAR(r.eta, 'YYYY-MM-DD') AS eta,
         TO_CHAR(r.etd, 'YYYY-MM-DD') AS etd,

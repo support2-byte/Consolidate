@@ -27,20 +27,23 @@ function isValidDate(dateString) {
   return !isNaN(date.getTime()) && normalized.match(/^\d{4}-\d{2}-\d{2}$/);
 }
 
-function validateConsignmentFields({
-  consignment_number,
-  shipper,
-  consignee,
-  origin,
-  destination,
-  eform,
-  eform_date,
-  consignment_value,
-  voyage,
-  eta,
-  containers,
-  orders,
-}) {
+function validateConsignmentFields(
+  {
+    consignment_number,
+    shipper,
+    consignee,
+    origin,
+    destination,
+    eform,
+    eform_date,
+    consignment_value,
+    voyage,
+    eta,
+    containers,
+    orders,
+  },
+  { allowEmpty = false } = {},
+) {
   const errors = [];
   if (!consignment_number) errors.push("consignment_number");
   if (!shipper) errors.push("shipper");
@@ -60,9 +63,9 @@ function validateConsignmentFields({
   if (!voyage || voyage.length < 3)
     errors.push(`voyage (min 3 chars, got: "${voyage}")`);
   if (eta && !isValidDate(eta)) errors.push(`eta (got: "${eta}")`);
-  if (!Array.isArray(containers) || containers.length < 1)
+  if (!Array.isArray(containers) || (!allowEmpty && containers.length < 1))
     errors.push("containers (at least one required)");
-  if (!Array.isArray(orders) || orders.length < 1)
+  if (!Array.isArray(orders) || (!allowEmpty && orders.length < 1))
     errors.push("orders (at least one required)");
   return errors;
 }
@@ -566,7 +569,9 @@ export async function updateConsignment(req, res) {
       orders: data.orders || [],
     };
 
-    const validationErrors = validateConsignmentFields(input);
+    const validationErrors = validateConsignmentFields(input, {
+      allowEmpty: true,
+    });
     if (validationErrors.length > 0) {
       logger.warn(`[updateConsignment] Validation failed`, {
         consignment_id: id,
@@ -860,9 +865,14 @@ export async function updateConsignment(req, res) {
         Array.isArray(data.cleared_item_ids) &&
         data.cleared_item_ids.length > 0
       ) {
+        const stillAssigned = new Set(
+          (Array.isArray(data.assignments) ? data.assignments : [])
+            .map((a) => parseInt(a.shippingDetailId, 10))
+            .filter((n) => !isNaN(n)),
+        );
         const clearedIds = data.cleared_item_ids
           .map((cid) => parseInt(cid, 10))
-          .filter((cid) => !isNaN(cid));
+          .filter((cid) => !isNaN(cid) && !stillAssigned.has(cid));
 
         if (clearedIds.length > 0) {
           const clearResult = await client.query(

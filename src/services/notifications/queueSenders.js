@@ -9,6 +9,7 @@ import { generateOtp } from "../auth/generateOtp.js";
 import { INVOICE_LOOKUP } from "../orders/invoiceLookup.js";
 import { sendKycFormEmail } from "../email/sendKycEmail.js";
 import { sendSigningQueueById } from "../signing/signingService.js";
+import { sendStorageReminderById } from "../reminders/storageReminderSender.js";
 
 const FORM_BASE_URL = process.env.FORM_BASE_URL || "http://localhost:5174";
 const KYC_PATH_BY_COMPANY = { RGSL: "rgsl", MF: "mf", CAS: "cas" };
@@ -186,4 +187,8 @@ export const QUEUES = {
   },
   invoice: { table: "invoice_email_queue", send: sendInvoiceById },
   signing: { table: "signing_email_queue", send: sendSigningQueueById },
+  storageReminder: {
+    table: "storage_reminder_email_queue",
+    send: sendStorageReminderById,
+  },
 };

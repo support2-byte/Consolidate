@@ -1042,6 +1042,9 @@ export async function getOrdersConsignments(req, res) {
         SELECT
         r.id,
         r.receiver_name  AS receivername,
+        r.cnic AS party_cnic,
+        r.emirates_id AS party_emirates_id,
+        r.passport_number AS party_passport,
         r.containers,
         r.receiver_marks_and_number,
         r.receiver_marks_and_number AS marksAndNumber,
@@ -1093,6 +1096,9 @@ export async function getOrdersConsignments(req, res) {
         o.place_of_loading,
         o.place_of_delivery,
         s.sender_name,
+        s.cnic AS sender_cnic,
+        s.emirates_id AS sender_emirates_id,
+        s.passport_number AS sender_passport,
         rfd.rfd_date,
         ${receiversSub}
       FROM orders o
@@ -1137,8 +1143,22 @@ export async function getOrdersConsignments(req, res) {
         place_of_loading: row.place_of_loading,
         place_of_delivery: row.place_of_delivery,
         sender_name: row.sender_name || null,
+        sender_ids: {
+          cnic: row.sender_cnic || "",
+          emiratesId: row.sender_emirates_id || "",
+          passport: row.sender_passport || "",
+        },
         rfd_date: row.rfd_date || null,
-        receivers,
+        receivers: receivers.map(
+          ({ party_cnic, party_emirates_id, party_passport, ...rest }) => ({
+            ...rest,
+            partyIds: {
+              cnic: party_cnic || "",
+              emiratesId: party_emirates_id || "",
+              passport: party_passport || "",
+            },
+          }),
+        ),
       };
     });
 
