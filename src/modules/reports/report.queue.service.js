@@ -219,13 +219,18 @@ export const enqueueReportEmail = async ({
   subject,
   message,
   statuses = [],
+  createdFrom = null,
+  createdTo = null,
   queuedBy = null,
 }) => {
-  const sync = await syncInvoicesBeforeReport({ budgetMs: 60_000 });
+  const statusOnly = keys.every((k) => k === "status");
+  const sync = statusOnly
+    ? { ok: true, skipped: true }
+    : await syncInvoicesBeforeReport({ budgetMs: 60_000 });
   const { built, pdfs, body, reportDay } = await buildReportEmail(
     keys,
     message,
-    { statuses },
+    { statuses, createdFrom, createdTo },
   );
   const finalSubject = subject || `Daily Management Reports - ${reportDay}`;
 
@@ -266,7 +271,11 @@ export const enqueueReportEmail = async ({
       );
     }
     await client.query("COMMIT");
-    return { id, reportDay, invoiceSync: sync.ok ? "ok" : "failed" };
+    return {
+      id,
+      reportDay,
+      invoiceSync: sync.skipped ? "skipped" : sync.ok ? "ok" : "failed",
+    };
   } catch (err) {
     await client.query("ROLLBACK").catch(() => {});
     throw err;

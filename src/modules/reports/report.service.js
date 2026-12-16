@@ -479,12 +479,14 @@ const ITEM_STATUS_SQL = `COALESCE(NULLIF(oi.status, ''), oi.consignment_status, 
 
 export const generateStatusReport = async (
   now = new Date(),
-  { statuses = [] } = {},
+  { statuses = [], createdFrom = null, createdTo = null } = {},
 ) => {
   const t0 = Date.now();
   const empty = (selected = []) => ({
     ...buildStatusReport({ items: [], assigns: [], now }),
     statusFilter: selected,
+    createdFrom,
+    createdTo,
   });
 
   const { rows: known } = await pool.query(
@@ -521,7 +523,7 @@ export const generateStatusReport = async (
             r.cnic AS receiver_cnic, r.emirates_id AS receiver_eid, r.passport_number AS receiver_passport,
             COALESCE(oi.total_number, 0)::int AS total_qty,
             COALESCE(oi.weight, 0)::float8 AS weight,
-            GREATEST(0, COALESCE(oi.remaining_qty, oi.total_number, 0))::int AS remaining_qty,
+            COALESCE(oi.total_number, 0)::int AS remaining_qty,
             ${ITEM_STATUS_SQL} AS item_status,
             st.created_time AS status_time,
             COALESCE(TO_CHAR(st.eta, 'YYYY-MM-DD'), TO_CHAR(la.eta, 'YYYY-MM-DD')) AS eta
@@ -559,9 +561,11 @@ export const generateStatusReport = async (
           LIMIT 1
        ) la ON TRUE
       WHERE ${ITEM_STATUS_SQL} <> ''
-        AND GREATEST(0, COALESCE(oi.remaining_qty, oi.total_number, 0)) > 0
-        AND ($1::text[] IS NULL OR ${ITEM_STATUS_SQL} = ANY($1::text[]))`,
-    [selected.length ? selected : null],
+        AND COALESCE(oi.total_number, 0) > 0
+        AND ($1::text[] IS NULL OR ${ITEM_STATUS_SQL} = ANY($1::text[]))
+        AND ($2::date IS NULL OR o.created_at::date >= $2::date)
+        AND ($3::date IS NULL OR o.created_at::date <= $3::date)`,
+    [selected.length ? selected : null, createdFrom, createdTo],
   );
 
   const items = itemRows.map((r) => ({
@@ -609,35 +613,27 @@ export const generateStatusReport = async (
   }));
   if (!items.length) return empty(selected);
 
-  const { rows: done } = await pool.query(
-    `SELECT oi.order_id
-       FROM order_items oi
-       LEFT JOIN (SELECT order_item_id, SUM(qty_delivered)::float8 AS got
-                    FROM order_collection_items GROUP BY order_item_id) c
-              ON c.order_item_id = oi.id
-      WHERE oi.order_id = ANY($1::int[])
-      GROUP BY oi.order_id
-     HAVING BOOL_AND(COALESCE(oi.total_number, 0) > 0
-                     AND COALESCE(c.got, 0) >= oi.total_number)`,
-    [[...new Set(items.map((i) => i.orderId))]],
-  );
-  const fully = new Set(done.map((r) => Number(r.order_id)));
-  const open = items.filter((i) => !fully.has(i.orderId));
-  if (!open.length) return empty(selected);
-
-  const openIds = open.map((i) => i.itemId);
+  const openIds = items.map((i) => i.itemId);
   const assigns = await loadAssigns(openIds);
   const shipping = await loadShipping(openIds);
-  const report = buildStatusReport({ items: open, assigns, shipping, now });
+  const report = buildStatusReport({
+    items,
+    assigns,
+    shipping,
+    statusOrder: knownNames,
+    now,
+  });
 
   logger.info("[STATUS-REPORT] generated", {
     statuses: selected.length ? selected : "all",
-    items: open.length,
+    createdFrom,
+    createdTo,
+    items: items.length,
     rows: report.rows.length,
     orders: report.tiles.orders,
     ms: Date.now() - t0,
   });
-  return { ...report, statusFilter: selected };
+  return { ...report, statusFilter: selected, createdFrom, createdTo };
 };
 
 const DUE_LOOKBACK_DAYS = Math.max(
