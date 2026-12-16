@@ -1,4 +1,5 @@
 import { fmtDay, fmtStamp, int, money, plural } from "./reportTemplate.js";
+import { dayNumber } from "./reportBuilder.js";
 
 const consLabel = (c) =>
   c
@@ -159,6 +160,129 @@ export const rfdSpec = (
   emptyText: "No cargo is ready for delivery.",
   subject: `Daily Warehouse Outstanding Report - ${fmtStamp(report.generatedAt).split(" · ")[0]} (${plural(report.tiles.orders, "order", "orders")}, AED ${money(report.tiles.outstandingAed)})`,
   fileName: `Warehouse-Outstanding-${report.reportDate}.pdf`,
+});
+
+const ARRIVED_LABELS = {
+  "Ready for Delivery": "RFD",
+  "Shipment Delivered": "Delivered",
+};
+
+const statusCell = (r) => [
+  ...(r.statuses.length
+    ? r.statuses.map((s) => ({ bold: true, t: s }))
+    : [{ t: "-" }]),
+  ...(r.rfdDate ? [{ cls: "small", t: `Since ${fmtDay(r.rfdDate)}` }] : []),
+];
+
+const etaCell = (r, today) => {
+  if (!r.eta) return [{ cls: "small", t: "No ETA" }];
+  const line = { bold: true, t: fmtDay(r.eta) };
+  if (r.statuses.length && r.statuses.every((s) => ARRIVED_LABELS[s])) {
+    return [
+      line,
+      {
+        cls: "small",
+        t: r.statuses.map((s) => ARRIVED_LABELS[s]).join(" / "),
+      },
+    ];
+  }
+  const d = dayNumber(r.eta) - dayNumber(today);
+  if (d < 0)
+    return [line, { cls: "red", t: `${plural(-d, "day", "days")} past` }];
+  if (d === 0) return [line, { cls: "late", t: "Today" }];
+  return [line, { cls: "small", t: `in ${plural(d, "day", "days")}` }];
+};
+
+const statusFilterText = (list) => {
+  if (!list.length) return "All statuses";
+  const text = list.join(", ");
+  return text.length > 110 ? `${list.length} statuses selected` : text;
+};
+
+const personLines = (p) => [
+  ...(p.contact ? [{ k: "Contact", v: p.contact }] : []),
+  ...(p.email ? [{ k: "Email", v: p.email }] : []),
+  ...(p.address ? [{ k: "Address", v: p.address }] : []),
+  ...p.ids.map(([k, v]) => ({ k, v })),
+];
+
+const partyBox = (title, list) => ({
+  title,
+  people: (list.length ? list : [{ name: "", ids: [] }]).map((p) => ({
+    name: p.name || "-",
+    lines: personLines(p),
+  })),
+});
+
+const factList = (r) => {
+  const more = r.goods.length > 4 ? ` (+${r.goods.length - 4} more)` : "";
+  return [
+    ["Route", r.routeParts.join(" → "), r.routeParts],
+    ["Goods", r.goods.slice(0, 4).join("; ") + (r.goods.length ? more : "")],
+    ["Vessel", r.vessel.join(", ")],
+    ["Voyage", r.voyage.join(", ")],
+    ["Shipping line", r.shippingLine.join(", ")],
+    ["Seal no.", r.seals.join(", ")],
+    ["Container", r.containerKinds.join(", ")],
+    ["Booking ref", r.bookingRef],
+    ["Marks", r.marks.join("; ")],
+    ["Remarks", r.remarks.join("; ")],
+  ].filter(([, v]) => v);
+};
+
+export const statusSpec = (
+  report,
+  { warehouseLabel = "Dubai warehouse" } = {},
+) => ({
+  kind: "status",
+  layout: "blocks",
+  title: "Status Wise Outstanding Report",
+  subtitle: `${statusFilterText(report.statusFilter || [])} · cargo not yet collected, with status date, ETA and party details`,
+  generatedAt: report.generatedAt,
+  warehouseLabel,
+  tiles: [
+    { label: "Pending orders", value: int(report.tiles.orders) },
+    { label: "Consignments", value: int(report.tiles.consignments) },
+    { label: "Pending packages", value: int(report.tiles.packages) },
+    {
+      label: "Pending weight (KG)",
+      value: int(Math.round(report.tiles.weightKg)),
+    },
+    {
+      label: "Orders past ETA",
+      value: int(report.tiles.overdueOrders),
+      warn: true,
+    },
+  ],
+  blocks: report.rows.map((r) => ({
+    head: [
+      { label: "Consignment / Order", lines: consCell(r) },
+      { label: "Container", lines: containerCell(r) },
+      { label: "Status", lines: statusCell(r) },
+      { label: "ETA", lines: etaCell(r, report.reportDate) },
+      {
+        label: "Packages / Weight",
+        lines: [
+          { bold: true, t: plural(r.pkgs, "pkg", "pkgs") },
+          { t: `${int(Math.round(r.kgs))} kg` },
+        ],
+      },
+    ],
+    parties: [
+      partyBox("Shipper", r.shippers),
+      partyBox("Consignee", r.consignees),
+    ],
+    facts: factList(r),
+  })),
+  totalLabel: `TOTAL · ${plural(report.tiles.orders, "ORDER", "ORDERS")}`,
+  totalCells: [
+    `${int(report.tiles.packages)} pkgs`,
+    `${int(Math.round(report.tiles.weightKg))} kg`,
+  ],
+  footnote: `Statuses: ${(report.statusFilter || []).length ? report.statusFilter.join(", ") : "all"}. Lists cargo with quantity still to be collected whose current status is one of the selected statuses. Status date is when the item entered that status; ETA is the tracking ETA recorded for it (RFD or Delivered date for those statuses). Party details show only what is recorded.`,
+  emptyText: "No cargo matches the selected statuses.",
+  subject: `Status Report - ${fmtDay(report.reportDate)} (${plural(report.tiles.orders, "order", "orders")})`,
+  fileName: `Status-Report-${report.reportDate}.pdf`,
 });
 
 const collectionsSpec = (

@@ -14,11 +14,13 @@ const getRecipients = () =>
 export const sendEtaReachedEmail = async (allItems) => {
   const recipients = getRecipients();
   if (!recipients.length) {
-    logger.warn("ETA reached email skipped: ETA_NOTIFICATION_EMAILS is empty");
+    logger.warn("ETA email skipped: ETA_NOTIFICATION_EMAILS is empty");
     return { sent: false, count: allItems.length };
   }
 
-  const orderCount = groupEtaReachedItems(allItems).length;
+  const groups = groupEtaReachedItems(allItems);
+  const overdue = groups.filter((g) => g.minDays < 0).length;
+  const orders = `${groups.length} order${groups.length > 1 ? "s" : ""}`;
   const html = buildEtaReachedEmailHtml({
     items: allItems,
     adminUrl: process.env.ETA_ADMIN_PAGE_URL || "",
@@ -27,13 +29,14 @@ export const sendEtaReachedEmail = async (allItems) => {
   await transporter.sendMail({
     from: process.env.GMAIL_FROM_ADDRESS || process.env.GMAIL_USER,
     to: recipients,
-    subject: `ETA Monitoring: ${allItems.length} item${allItems.length > 1 ? "s" : ""} reached ETA across ${orderCount} order${orderCount > 1 ? "s" : ""}`,
+    subject: `ETA Monitoring: ${orders} reaching ETA within 7 days${overdue ? `, ${overdue} overdue` : ""}`,
     html,
   });
 
-  logger.info("ETA reached email sent", {
+  logger.info("ETA email sent", {
     recipients: recipients.length,
+    orders: groups.length,
     items: allItems.length,
   });
-  return { sent: true, count: allItems.length };
+  return { sent: true, count: groups.length };
 };

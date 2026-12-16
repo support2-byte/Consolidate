@@ -22,7 +22,13 @@ import {
 } from "./customer.controller.js";
 import { getCustomerPartyIds } from "./customer-party-ids.controller.js";
 import upload from "../../middleware/upload.js";
-import { requireAuth } from "../auth/auth.middleware.js";
+import { requireAuth, requireRole } from "../auth/auth.middleware.js";
+import {
+  getCustomerParties,
+  getCustomerPartyInvoices,
+  getCustomerPartyOverview,
+  getPartyFinanceMap,
+} from "./customer-parties.controller.js";
 const router = express.Router();
 
 /**
@@ -434,5 +440,20 @@ router.post("/:zoho_id/sync", requireAuth, syncCustomer);
 router.patch("/:zoho_id/status", requireAuth, setCustomerStatus);
 
 router.post("/import-from-doc", requireAuth, bulkImportCustomersFromDocs);
+
+router.get("/parties/:role", requireAuth, getCustomerParties);
+router.get(
+  "/finance/parties",
+  requireAuth,
+  requireRole("super admin", "admin"),
+  getPartyFinanceMap,
+);
+router.get("/:zoho_id/overview", requireAuth, getCustomerPartyOverview);
+router.get(
+  "/:zoho_id/invoices",
+  requireAuth,
+  requireRole("super admin", "admin", "accounts"),
+  getCustomerPartyInvoices,
+);
 
 export default router;

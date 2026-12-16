@@ -4,19 +4,13 @@ import { sendEtaReachedEmail } from "./etaMonitor.email.js";
 import { cache } from "../../lib/cache/index.js";
 
 export const MAX_GRACE = 2;
+export const WINDOW_DAYS = 7;
 export const FINAL_STATUSES = ["Shipment Delivered", "Rejected", "Cancelled"];
+export const EXCLUDED_STATUSES = [...FINAL_STATUSES, "Ready for Delivery"];
 
-export const IDLE_SQL = `(CURRENT_DATE - GREATEST(m.status_since, COALESCE(m.last_grace_at, m.status_since))::date)`;
-
-export const CHECK_AFTER_SQL = `eta_check_after(m.order_item_id)`;
-
-const FINAL_LIST_SQL = FINAL_STATUSES.map(
+export const EXCLUDED_LIST_SQL = EXCLUDED_STATUSES.map(
   (s) => `'${s.replace(/'/g, "''")}'`,
 ).join(", ");
-
-export const ETA_REACHED_SQL = `(m.status_snapshot NOT IN (${FINAL_LIST_SQL})
-  AND eta_latest(m.order_item_id)::date <= CURRENT_DATE
-  AND (m.is_delayed = true OR ${IDLE_SQL} >= ${CHECK_AFTER_SQL}))`;
 
 const runChecks = async () => {
   const client = await pool.connect();
@@ -53,36 +47,8 @@ const runChecks = async () => {
              'Status changed. Grace counter reset.'
       FROM changed`);
 
-    const notified = await client.query(
-      `
-      WITH due AS (
-        SELECT m.order_item_id, m.status_snapshot AS status,
-               ${IDLE_SQL} AS idle_days, ${CHECK_AFTER_SQL} AS check_after
-        FROM eta_monitor m
-        WHERE m.is_delayed = false
-          AND m.status_snapshot <> ALL($1::text[])
-          AND ${IDLE_SQL} >= ${CHECK_AFTER_SQL}
-      ), ins AS (
-        INSERT INTO eta_notifications (order_item_id, status, idle_days)
-        SELECT order_item_id, status, idle_days FROM due
-        ON CONFLICT (order_item_id) WHERE state = 'pending' DO NOTHING
-        RETURNING order_item_id, status, idle_days
-      )
-      INSERT INTO eta_monitor_log (order_item_id, action, status, grace_used, eta, note)
-      SELECT ins.order_item_id, 'admin_notified', ins.status,
-             (SELECT grace_used FROM eta_monitor WHERE order_item_id = ins.order_item_id),
-             eta_latest(ins.order_item_id),
-             'Idle ' || ins.idle_days || ' days in "' || ins.status || '" (check point: '
-               || due.check_after || ' days). Admin notified.'
-      FROM ins JOIN due ON due.order_item_id = ins.order_item_id`,
-      [FINAL_STATUSES],
-    );
-
     await client.query("COMMIT");
-    return {
-      statusChanges: reset.rowCount,
-      notified: notified.rowCount,
-    };
+    return { statusChanges: reset.rowCount };
   } catch (err) {
     await client.query("ROLLBACK");
     throw err;
@@ -96,18 +62,20 @@ const notifyEtaReached = async () => {
     const { rows } = await pool.query(
       `SELECT m.order_item_id, m.status_snapshot AS status, r.receiver_name,
               o.rgl_booking_number, eta_latest(m.order_item_id) AS eta,
-              (CURRENT_DATE - eta_latest(m.order_item_id)::date) AS overdue_days
+              (eta_latest(m.order_item_id)::date - CURRENT_DATE) AS days_left
        FROM eta_monitor m
        JOIN order_items oi ON oi.id = m.order_item_id
        JOIN receivers r ON r.id = oi.receiver_id
        JOIN orders o ON o.id = r.order_id
-       WHERE ${ETA_REACHED_SQL}
-       ORDER BY overdue_days DESC, o.rgl_booking_number, m.order_item_id`,
+       WHERE m.status_snapshot NOT IN (${EXCLUDED_LIST_SQL})
+         AND eta_latest(m.order_item_id) IS NOT NULL
+         AND eta_latest(m.order_item_id)::date <= CURRENT_DATE + ${WINDOW_DAYS}
+       ORDER BY days_left ASC, o.rgl_booking_number, m.order_item_id`,
     );
     if (!rows.length) return { sent: false, count: 0 };
     return await sendEtaReachedEmail(rows);
   } catch (err) {
-    logger.error("ETA reached email failed", { error: err.message });
+    logger.error("ETA email failed", { error: err.message });
     return { sent: false, error: err.message };
   }
 };

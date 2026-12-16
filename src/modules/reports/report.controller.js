@@ -33,9 +33,22 @@ const parseRecipients = (b) => {
   return { to, cc, bcc };
 };
 
+const MAX_STATUSES = 30;
+
+const cleanStatuses = (v) =>
+  [
+    ...new Set(
+      (Array.isArray(v) ? v : String(v ?? "").split("|"))
+        .map((s) => String(s).trim())
+        .filter(Boolean),
+    ),
+  ].slice(0, MAX_STATUSES);
+
 export const previewReport = (key) => async (req, res) => {
   try {
-    const { report, spec } = await buildSpec(key);
+    const { report, spec } = await buildSpec(key, {
+      statuses: cleanStatuses(req.query.statuses),
+    });
     return res.json({
       success: true,
       report,
@@ -52,7 +65,9 @@ export const previewReport = (key) => async (req, res) => {
 
 export const pdfReport = (key) => async (req, res) => {
   try {
-    const { spec } = await buildSpec(key);
+    const { spec } = await buildSpec(key, {
+      statuses: cleanStatuses(req.query.statuses),
+    });
     const buf = await renderReportPdf(spec);
     res.setHeader("Content-Type", "application/pdf");
     res.setHeader(
@@ -96,6 +111,7 @@ export const queueReports = async (req, res) => {
       bcc: rec.bcc,
       subject,
       message,
+      statuses: cleanStatuses(b.statuses),
       queuedBy: req.user?.email || null,
     });
     logger.info("[REPORT] queued", { id: made.id, by: req.user?.email, keys });
