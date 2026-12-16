@@ -128,6 +128,64 @@ export const renderReportPdf = async (spec, { logoUrl = RGSL_LOGO } = {}) => {
 
   const gap = 8;
   const tw = (W - gap * (spec.tiles.length - 1)) / spec.tiles.length;
+  if (spec.summary) {
+    const sm = spec.summary;
+    const RH = 20;
+    const NW = 84;
+    const SW = W - NW * 5;
+    if (y + RH * (sm.rows.length + 2) + 24 > BOTTOM) {
+      doc.addPage();
+      y = M;
+    }
+    doc
+      .font("Helvetica-Bold")
+      .fontSize(10)
+      .fillColor(GREEN)
+      .text(sm.title, M, y, { lineBreak: false });
+    y += 16;
+    doc.rect(M, y, W, RH).fill(HEAD_BG);
+    sm.columns.forEach((c, i) => {
+      const cx = i === 0 ? M : M + SW + (i - 1) * NW;
+      doc
+        .font("Helvetica-Bold")
+        .fontSize(7)
+        .fillColor(HEAD_INK)
+        .text(c.toUpperCase(), cx + PAD, y + 7, {
+          width: (i === 0 ? SW : NW) - PAD * 2,
+          align: i === 0 ? "left" : "right",
+          lineBreak: false,
+        });
+    });
+    y += RH;
+    const drawSum = (row, bold, last) => {
+      if (bold) doc.rect(M, y, W, RH).fill(HEAD_BG);
+      row.forEach((c, i) => {
+        const cx = i === 0 ? M : M + SW + (i - 1) * NW;
+        const late = i === 5 && c !== "0";
+        doc
+          .font(bold || i === 0 ? "Helvetica-Bold" : "Helvetica")
+          .fontSize(9)
+          .fillColor(late ? "#c62828" : INK)
+          .text(c, cx + PAD, y + 6, {
+            width: (i === 0 ? SW : NW) - PAD * 2,
+            align: i === 0 ? "left" : "right",
+            lineBreak: false,
+          });
+      });
+      if (!last) {
+        doc
+          .moveTo(M, y + RH)
+          .lineTo(M + W, y + RH)
+          .lineWidth(0.5)
+          .strokeColor(LINE)
+          .stroke();
+      }
+      y += RH;
+    };
+    sm.rows.forEach((r) => drawSum(r, false, false));
+    drawSum(sm.total, true, true);
+    y += 16;
+  }
   spec.tiles.forEach((t, i) => {
     const x = M + i * (tw + gap);
     doc
@@ -148,7 +206,7 @@ export const renderReportPdf = async (spec, { logoUrl = RGSL_LOGO } = {}) => {
       .fillColor(GREEN)
       .text(t.value, x + 9, y + 24, { width: tw - 18, lineBreak: false });
   });
-  y += 46 + 16;
+  if (spec.tiles.length) y += 46 + 16;
 
   const drawHeader = () => {
     const hh = 26;

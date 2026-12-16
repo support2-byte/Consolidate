@@ -35,6 +35,21 @@ const parseRecipients = (b) => {
 
 const MAX_STATUSES = 30;
 
+const cleanDate = (v) => {
+  const s = String(v ?? "").trim();
+  return /^\d{4}-\d{2}-\d{2}$/.test(s) && !Number.isNaN(Date.parse(s))
+    ? s
+    : null;
+};
+
+const statusOpts = (src = {}) => {
+  let createdFrom = cleanDate(src.createdFrom);
+  let createdTo = cleanDate(src.createdTo);
+  if (createdFrom && createdTo && createdFrom > createdTo)
+    [createdFrom, createdTo] = [createdTo, createdFrom];
+  return { statuses: cleanStatuses(src.statuses), createdFrom, createdTo };
+};
+
 const cleanStatuses = (v) =>
   [
     ...new Set(
@@ -46,9 +61,7 @@ const cleanStatuses = (v) =>
 
 export const previewReport = (key) => async (req, res) => {
   try {
-    const { report, spec } = await buildSpec(key, {
-      statuses: cleanStatuses(req.query.statuses),
-    });
+    const { report, spec } = await buildSpec(key, statusOpts(req.query));
     return res.json({
       success: true,
       report,
@@ -65,9 +78,7 @@ export const previewReport = (key) => async (req, res) => {
 
 export const pdfReport = (key) => async (req, res) => {
   try {
-    const { spec } = await buildSpec(key, {
-      statuses: cleanStatuses(req.query.statuses),
-    });
+    const { spec } = await buildSpec(key, statusOpts(req.query));
     const buf = await renderReportPdf(spec);
     res.setHeader("Content-Type", "application/pdf");
     res.setHeader(
@@ -111,7 +122,7 @@ export const queueReports = async (req, res) => {
       bcc: rec.bcc,
       subject,
       message,
-      statuses: cleanStatuses(b.statuses),
+      ...statusOpts(b),
       queuedBy: req.user?.email || null,
     });
     logger.info("[REPORT] queued", { id: made.id, by: req.user?.email, keys });

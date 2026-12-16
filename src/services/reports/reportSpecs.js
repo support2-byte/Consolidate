@@ -230,60 +230,104 @@ const factList = (r) => {
   ].filter(([, v]) => v);
 };
 
+const statusTitle = () => "Status Report";
+
+const createdRangeText = (from, to) => {
+  if (from && to) return `${fmtDay(from)} to ${fmtDay(to)}`;
+  if (from) return `from ${fmtDay(from)}`;
+  if (to) return `up to ${fmtDay(to)}`;
+  return "any date";
+};
+
 export const statusSpec = (
   report,
   { warehouseLabel = "Dubai warehouse" } = {},
-) => ({
-  kind: "status",
-  layout: "blocks",
-  title: "Status Wise Outstanding Report",
-  subtitle: `${statusFilterText(report.statusFilter || [])} · cargo not yet collected, with status date, ETA and party details`,
-  generatedAt: report.generatedAt,
-  warehouseLabel,
-  tiles: [
-    { label: "Pending orders", value: int(report.tiles.orders) },
-    { label: "Consignments", value: int(report.tiles.consignments) },
-    { label: "Pending packages", value: int(report.tiles.packages) },
-    {
-      label: "Pending weight (KG)",
-      value: int(Math.round(report.tiles.weightKg)),
-    },
-    {
-      label: "Orders past ETA",
-      value: int(report.tiles.overdueOrders),
-      warn: true,
-    },
-  ],
-  blocks: report.rows.map((r) => ({
-    head: [
-      { label: "Consignment / Order", lines: consCell(r) },
-      { label: "Container", lines: containerCell(r) },
-      { label: "Status", lines: statusCell(r) },
-      { label: "ETA", lines: etaCell(r, report.reportDate) },
-      {
-        label: "Packages / Weight",
-        lines: [
-          { bold: true, t: plural(r.pkgs, "pkg", "pkgs") },
-          { t: `${int(Math.round(r.kgs))} kg` },
+) => {
+  const filter = report.statusFilter || [];
+  const t = report.tiles;
+  const numbers = (a) => [
+    int(a.orders),
+    int(a.consignments),
+    int(a.packages),
+    int(Math.round(a.weightKg)),
+    int(a.overdueOrders),
+  ];
+  const byName = new Map(
+    (report.statusSummary || []).map((x) => [x.status, x]),
+  );
+  const names = filter.length ? filter : [...byName.keys()];
+  const zero = {
+    orders: 0,
+    consignments: 0,
+    packages: 0,
+    weightKg: 0,
+    overdueOrders: 0,
+  };
+  const multi = filter.length !== 1;
+
+  return {
+    kind: "status",
+    layout: "blocks",
+    title: statusTitle(filter),
+    subtitle: `Status: ${statusFilterText(filter)}  ·  Order created: ${createdRangeText(report.createdFrom, report.createdTo)}`,
+    generatedAt: report.generatedAt,
+    warehouseLabel,
+    tiles: multi
+      ? []
+      : [
+          { label: "Orders", value: int(t.orders) },
+          { label: "Consignments", value: int(t.consignments) },
+          { label: "Packages", value: int(t.packages) },
+          { label: "Weight (KG)", value: int(Math.round(t.weightKg)) },
+          { label: "Orders past ETA", value: int(t.overdueOrders), warn: true },
         ],
-      },
+    summary: multi
+      ? {
+          title: "Summary by status",
+          columns: [
+            "Status",
+            "Orders",
+            "Consignments",
+            "Packages",
+            "Weight (KG)",
+            "Past ETA",
+          ],
+          rows: names.map((n) => [n, ...numbers(byName.get(n) || zero)]),
+          total: ["Total", ...numbers(t)],
+        }
+      : null,
+    blocks: report.rows.map((r) => ({
+      head: [
+        { label: "Consignment / Order", lines: consCell(r) },
+        { label: "Container", lines: containerCell(r) },
+        { label: "Status", lines: statusCell(r) },
+        { label: "ETA", lines: etaCell(r, report.reportDate) },
+        {
+          label: "Packages / Weight",
+          lines: [
+            { bold: true, t: plural(r.pkgs, "pkg", "pkgs") },
+            { t: `${int(Math.round(r.kgs))} kg` },
+          ],
+        },
+      ],
+      parties: [
+        partyBox("Shipper", r.shippers),
+        partyBox("Consignee", r.consignees),
+      ],
+      facts: factList(r),
+    })),
+    totalLabel: `TOTAL · ${plural(t.orders, "ORDER", "ORDERS")}`,
+    totalCells: [
+      `${int(t.packages)} pkgs`,
+      `${int(Math.round(t.weightKg))} kg`,
     ],
-    parties: [
-      partyBox("Shipper", r.shippers),
-      partyBox("Consignee", r.consignees),
-    ],
-    facts: factList(r),
-  })),
-  totalLabel: `TOTAL · ${plural(report.tiles.orders, "ORDER", "ORDERS")}`,
-  totalCells: [
-    `${int(report.tiles.packages)} pkgs`,
-    `${int(Math.round(report.tiles.weightKg))} kg`,
-  ],
-  footnote: `Statuses: ${(report.statusFilter || []).length ? report.statusFilter.join(", ") : "all"}. Lists cargo with quantity still to be collected whose current status is one of the selected statuses. Status date is when the item entered that status; ETA is the tracking ETA recorded for it (RFD or Delivered date for those statuses). Party details show only what is recorded.`,
-  emptyText: "No cargo matches the selected statuses.",
-  subject: `Status Report - ${fmtDay(report.reportDate)} (${plural(report.tiles.orders, "order", "orders")})`,
-  fileName: `Status-Report-${report.reportDate}.pdf`,
-});
+    footnote:
+      "Each order is listed under its current status. Status date is when the item entered that status; ETA is the tracking ETA recorded for it (the RFD or Delivered date for those statuses). Packages and weight are the full order quantities. Party details show only what is recorded.",
+    emptyText: "No orders match the selected statuses and created date range.",
+    subject: `${statusTitle(filter)} - ${fmtDay(report.reportDate)} (${plural(t.orders, "order", "orders")})`,
+    fileName: `Status-Report-${report.reportDate}.pdf`,
+  };
+};
 
 const collectionsSpec = (
   report,

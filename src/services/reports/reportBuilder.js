@@ -114,6 +114,7 @@ export const buildRfdReport = ({
   assigns,
   invoices,
   now = new Date(),
+  splitByStatus = false,
 }) => {
   const today = ymd(now);
   const todayNo = dayNumber(today);
@@ -157,7 +158,7 @@ export const buildRfdReport = ({
 
     glist.forEach((g, i) => {
       if (!shares[i]) return;
-      const key = `${consKey(g.consignment)}|${it.orderId}`;
+      const key = `${consKey(g.consignment)}|${it.orderId}${splitByStatus ? `|${it.status || ""}` : ""}`;
       if (!rows.has(key)) {
         rows.set(key, {
           key,
@@ -319,9 +320,16 @@ export const buildStatusReport = ({
   items,
   assigns,
   shipping = [],
+  statusOrder = [],
   now = new Date(),
 }) => {
-  const base = buildRfdReport({ items, assigns, invoices: [], now });
+  const base = buildRfdReport({
+    items,
+    assigns,
+    invoices: [],
+    now,
+    splitByStatus: true,
+  });
   const byItem = new Map(items.map((i) => [i.itemId, i]));
   const shipByItem = new Map();
   for (const s of shipping) {
@@ -394,21 +402,34 @@ export const buildStatusReport = ({
     };
   });
 
-  const overdue = new Set(
-    rows
-      .filter(
-        (r) =>
-          r.eta &&
-          r.eta < base.reportDate &&
-          !r.statuses.every((s) => ARRIVED_STATUSES.includes(s)),
-      )
-      .map((r) => r.orderId),
+  const rank = new Map(statusOrder.map((n, i) => [n, i]));
+  const stOf = (r) => r.statuses[0] || "";
+  rows.sort(
+    (a, b) =>
+      (rank.get(stOf(a)) ?? 999) - (rank.get(stOf(b)) ?? 999) ||
+      (a.eta || "9999-99-99").localeCompare(b.eta || "9999-99-99") ||
+      String(a.formNo).localeCompare(String(b.formNo), undefined, {
+        numeric: true,
+      }),
   );
-  return {
-    ...base,
-    rows,
-    tiles: { ...base.tiles, overdueOrders: overdue.size },
-  };
+
+  const isOverdue = (r) =>
+    r.eta && r.eta < base.reportDate && !ARRIVED_STATUSES.includes(stOf(r));
+  const agg = (list) => ({
+    orders: new Set(list.map((r) => r.orderId)).size,
+    consignments: new Set(
+      list.filter((r) => r.consignment).map((r) => consKey(r.consignment)),
+    ).size,
+    packages: list.reduce((a, r) => a + r.pkgs, 0),
+    weightKg: list.reduce((a, r) => a + r.kgs, 0),
+    overdueOrders: new Set(list.filter(isOverdue).map((r) => r.orderId)).size,
+  });
+  const statusSummary = [...new Set(rows.map(stOf))].map((name) => ({
+    status: name,
+    ...agg(rows.filter((r) => stOf(r) === name)),
+  }));
+
+  return { ...base, rows, tiles: agg(rows), statusSummary };
 };
 
 const timeOf = (v) =>
