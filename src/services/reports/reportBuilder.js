@@ -175,6 +175,9 @@ export const buildRfdReport = ({
           pkgs: 0,
           kgs: 0,
           rfdDates: [],
+          statusSet: new Set(),
+          etas: [],
+          itemIds: new Set(),
           invoices: [],
         });
       }
@@ -185,6 +188,9 @@ export const buildRfdReport = ({
       r.kgs += perUnit * shares[i];
       const d = ymd(it.rfdTime);
       if (d) r.rfdDates.push(d);
+      r.itemIds.add(it.itemId);
+      if (it.status) r.statusSet.add(it.status);
+      if (it.eta) r.etas.push(it.eta);
     });
   }
 
@@ -231,6 +237,9 @@ export const buildRfdReport = ({
       rfdDate: rfd,
       days,
       billableDays: billable,
+      statuses: [...r.statusSet],
+      itemIds: [...r.itemIds],
+      eta: r.etas.length ? [...r.etas].sort().pop() : null,
       fca: s.fca,
       fcy: s.fcyBalance,
       aedBalanceDirect: s.aedBalanceDirect,
@@ -285,6 +294,120 @@ export const buildRfdReport = ({
       totalAed: round2(out.reduce((s, r) => s + r.balanceAed, 0)),
     },
     rateMissing,
+  };
+};
+
+const ARRIVED_STATUSES = ["Ready for Delivery", "Shipment Delivered"];
+
+const clean = (v) => String(v ?? "").trim();
+
+const personOf = (p) => ({
+  name: clean(p.name),
+  contact: clean(p.contact),
+  email: clean(p.email),
+  address: clean(p.address),
+  ids: [
+    ["Emirates ID", clean(p.eid)],
+    ["CNIC", clean(p.cnic)],
+    ["Passport", clean(p.passport)],
+  ].filter(([, v]) => v),
+});
+
+const uniq = (list) => [...new Set(list.map(clean).filter(Boolean))];
+
+export const buildStatusReport = ({
+  items,
+  assigns,
+  shipping = [],
+  now = new Date(),
+}) => {
+  const base = buildRfdReport({ items, assigns, invoices: [], now });
+  const byItem = new Map(items.map((i) => [i.itemId, i]));
+  const shipByItem = new Map();
+  for (const s of shipping) {
+    if (!shipByItem.has(s.detailId)) shipByItem.set(s.detailId, []);
+    shipByItem.get(s.detailId).push(s);
+  }
+
+  const rows = base.rows.map((r) => {
+    const its = r.itemIds.map((id) => byItem.get(id)).filter(Boolean);
+    const first = its[0] || {};
+    const shippers = new Map();
+    const consignees = new Map();
+    for (const it of its) {
+      const swap = it.senderType === "receiver";
+      const owner = personOf(it.sender || {});
+      const rec = personOf(it.receiver || {});
+      const rk = `r${it.receiverId}`;
+      if (swap) {
+        if (!shippers.has(rk)) shippers.set(rk, rec);
+        if (!consignees.has("o")) consignees.set("o", owner);
+      } else {
+        if (!shippers.has("o")) shippers.set("o", owner);
+        if (!consignees.has(rk)) consignees.set(rk, rec);
+      }
+    }
+
+    const goods = uniq(
+      its.map((it) => {
+        const kind = [it.category, it.subcategory]
+          .map(clean)
+          .filter(Boolean)
+          .join(" - ");
+        const type = clean(it.type);
+        return [kind, type && `(${type})`].filter(Boolean).join(" ");
+      }),
+    );
+
+    const ship = its
+      .flatMap((it) => shipByItem.get(it.itemId) || [])
+      .filter((s) =>
+        r.consignment
+          ? consKey(s.consignmentNumber) === consKey(r.consignment)
+          : !clean(s.consignmentNumber),
+      );
+
+    const routeParts = uniq([
+      first.placeOfLoading,
+      first.placeOfDelivery,
+      first.finalDestination,
+    ]);
+
+    return {
+      ...r,
+      shippers: [...shippers.values()],
+      consignees: [...consignees.values()],
+      bookingRef: clean(first.bookingRef),
+      routeParts,
+      goods,
+      marks: uniq(its.map((it) => it.marks)),
+      remarks: uniq(its.map((it) => it.orderRemarks)),
+      vessel: uniq(ship.map((s) => s.vessel)),
+      voyage: uniq(ship.map((s) => s.voyage)),
+      shippingLine: uniq(ship.map((s) => s.shippingLine)),
+      seals: uniq(ship.map((s) => s.sealNo)),
+      containerKinds: uniq(
+        ship.map((s) =>
+          [clean(s.size), clean(s.type)].filter(Boolean).join(" "),
+        ),
+      ),
+    };
+  });
+
+  const overdue = new Set(
+    rows
+      .filter(
+        (r) =>
+          r.eta &&
+          r.eta < base.reportDate &&
+          !r.statuses.every((s) => ARRIVED_STATUSES.includes(s)),
+      )
+      .map((r) => r.orderId),
+  );
+  return {
+    ...base,
+    rows,
+    tiles: { ...base.tiles, overdueOrders: overdue.size },
   };
 };
 

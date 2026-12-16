@@ -36,6 +36,11 @@ const isRfd = (status) =>
 
 const round2 = (n) => Number(Number(n || 0).toFixed(2));
 
+const addDays = (iso, days) => {
+  const [y, m, d] = iso.split("-").map(Number);
+  return new Date(Date.UTC(y, m - 1, d + days)).toISOString().slice(0, 10);
+};
+
 const formatDay = (iso) => {
   const [y, m, d] = iso.split("-");
   return `${d} ${MONTHS[Number(m) - 1]} ${y}`;
@@ -183,6 +188,7 @@ export const evaluateItem = ({
   today,
   defaultFreeDays = FREE_STORAGE_DAYS,
   defaultRate = DEFAULT_STORAGE_RATE_AED,
+  minDays = SEND_AFTER_DAYS,
 }) => {
   const todayNo = dayNumber(today);
   const freeDays = numberOr(item.order_storage_free_days, defaultFreeDays);
@@ -200,7 +206,7 @@ export const evaluateItem = ({
     const day = ymd(rfdTimeFor(rfdTimes, slot.cid));
     if (!day) continue;
     const days = Math.max(0, todayNo - dayNumber(day));
-    if (days >= SEND_AFTER_DAYS) due.push({ ...slot, day, days });
+    if (days >= minDays) due.push({ ...slot, day, days });
   }
   if (!due.length) return null;
 
@@ -269,6 +275,8 @@ export const evaluateItem = ({
     dailyCharge: round2(dailyCharge),
     accrued: round2(accrued),
     showCharges: billableDays > 0 && rate > 0,
+    showFreeNotice: billableDays === 0,
+    freeEndDay: addDays(oldest.day, freeDays),
     consignmentCount: numbers.size ? String(numbers.size) : "-",
   };
 };
@@ -277,6 +285,7 @@ export const loadStorageReminderCandidates = async ({
   itemIds = null,
   now = new Date(),
   settings = null,
+  minDays = SEND_AFTER_DAYS,
 } = {}) => {
   const { rows: items } = await pool.query(ITEMS_SQL, [itemIds]);
   if (!items.length) return [];
@@ -322,10 +331,27 @@ export const loadStorageReminderCandidates = async ({
       today,
       defaultFreeDays: defaults.freeDays,
       defaultRate: defaults.rate,
+      minDays,
     });
     if (candidate) out.push(candidate);
   }
   return out;
+};
+
+export const loadOrderStorageItems = async (orderId, now = new Date()) => {
+  const settings = await getStorageSettings();
+  const { rows } = await pool.query(
+    "SELECT id FROM order_items WHERE order_id = $1",
+    [orderId],
+  );
+  if (!rows.length) return { items: [], settings };
+  const items = await loadStorageReminderCandidates({
+    itemIds: rows.map((r) => Number(r.id)),
+    now,
+    settings,
+    minDays: 0,
+  });
+  return { items, settings };
 };
 
 export const buildStorageReminderValues = (c, recipient, today) => ({
@@ -342,6 +368,7 @@ export const buildStorageReminderValues = (c, recipient, today) => ({
   Pending_Weight_KG: money(c.weightKg),
   Elapsed_Days: String(c.elapsedDays),
   Free_Days: String(c.freeDays),
+  Free_End_Date: formatDay(c.freeEndDay),
   Billable_Days: String(c.billableDays),
   Daily_Storage_AED: money(c.dailyCharge),
   Accrued_Storage_AED: money(c.accrued),
@@ -352,8 +379,8 @@ const INSERT_SQL = `
     order_id, order_item_id, receiver_id, item_ref, order_number,
     recipient_name, recipient_email, reminder_date, rfd_date, pending_qty,
     pending_weight, elapsed_days, billable_days, daily_rate, accrued_amount,
-    subject, body_html, queued_by, recipient_type
-  ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8::date,$9::date,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19)
+    subject, body_html, queued_by, recipient_type, free_days
+  ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8::date,$9::date,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20)
   ON CONFLICT (order_item_id, reminder_date, recipient_type) DO UPDATE SET
     receiver_id = EXCLUDED.receiver_id,
     item_ref = EXCLUDED.item_ref,
@@ -365,6 +392,7 @@ const INSERT_SQL = `
     pending_weight = EXCLUDED.pending_weight,
     elapsed_days = EXCLUDED.elapsed_days,
     billable_days = EXCLUDED.billable_days,
+    free_days = EXCLUDED.free_days,
     daily_rate = EXCLUDED.daily_rate,
     accrued_amount = EXCLUDED.accrued_amount,
     subject = EXCLUDED.subject,
@@ -437,9 +465,13 @@ export const queueStorageReminders = async ({
         c.rate,
         c.accrued,
         buildStorageReminderSubject(c.orderNumber),
-        renderStorageReminderHtml(values, { showCharges: c.showCharges }),
+        renderStorageReminderHtml(values, {
+          showCharges: c.showCharges,
+          showFreeNotice: c.showFreeNotice,
+        }),
         queuedBy,
         recipient.type,
+        c.freeDays,
       ]);
       if (!rows.length) summary.alreadyQueued += 1;
       else if (rows[0].inserted) summary.queued += 1;

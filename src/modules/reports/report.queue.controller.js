@@ -4,6 +4,7 @@ import { sendQueuedReportEmail } from "./report.queue.service.js";
 
 const LABELS = {
   rfd: "Warehouse Outstanding",
+  status: "Status Report",
   collections: "Delivery & Collection",
   collected: "Daily Collection",
   due: "Collection with Due Payments",

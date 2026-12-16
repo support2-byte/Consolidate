@@ -441,6 +441,11 @@ export async function getConsignments(req, res) {
       consignment_id = "",
       container_number = "",
       status = "",
+      vessel_id = "",
+      voyage = "",
+      date_field = "created_at",
+      date_from = "",
+      date_to = "",
     } = req.query;
 
     const offset = (parseInt(page) - 1) * parseInt(limit);
@@ -473,6 +478,8 @@ export async function getConsignments(req, res) {
         COALESCE(shipper_tp.company_name, cons.shipper) AS shipper,
         COALESCE(consignee_tp.company_name, cons.consignee) AS consignee,
         cons.eta,
+        cons.vessel,
+        cons.voyage,
         cons.containers,
         cons.created_at,
         cons.gross_weight,
@@ -574,6 +581,31 @@ export async function getConsignments(req, res) {
     if (status.trim()) {
       whereClauses.push(`cons.status = $${queryParams.length + 1}`);
       queryParams.push(status.trim());
+    }
+
+    if (String(vessel_id).trim()) {
+      whereClauses.push(`cons.vessel::text = $${queryParams.length + 1}`);
+      queryParams.push(String(vessel_id).trim());
+    }
+
+    if (String(voyage).trim()) {
+      whereClauses.push(`cons.voyage ILIKE $${queryParams.length + 1}`);
+      queryParams.push(`%${String(voyage).trim()}%`);
+    }
+
+    const dateColumn = date_field === "eta" ? "cons.eta" : "cons.created_at";
+    const isIsoDate = (v) => /^\d{4}-\d{2}-\d{2}$/.test(String(v).trim());
+    if (isIsoDate(date_from)) {
+      whereClauses.push(
+        `${dateColumn}::date >= $${queryParams.length + 1}::date`,
+      );
+      queryParams.push(String(date_from).trim());
+    }
+    if (isIsoDate(date_to)) {
+      whereClauses.push(
+        `${dateColumn}::date <= $${queryParams.length + 1}::date`,
+      );
+      queryParams.push(String(date_to).trim());
     }
 
     let whereClause = "";

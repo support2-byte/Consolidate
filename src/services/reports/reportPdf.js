@@ -127,7 +127,7 @@ export const renderReportPdf = async (spec, { logoUrl = RGSL_LOGO } = {}) => {
   y += 20;
 
   const gap = 8;
-  const tw = (W - gap * 5) / 6;
+  const tw = (W - gap * (spec.tiles.length - 1)) / spec.tiles.length;
   spec.tiles.forEach((t, i) => {
     const x = M + i * (tw + gap);
     doc
@@ -181,7 +181,8 @@ export const renderReportPdf = async (spec, { logoUrl = RGSL_LOGO } = {}) => {
     y += hh;
   };
 
-  if (!spec.rows.length) {
+  const isBlocks = spec.layout === "blocks";
+  if (isBlocks ? !spec.blocks.length : !spec.rows.length) {
     doc.roundedRect(M, y, W, 60, 6).lineWidth(0.8).stroke(LINE);
     doc
       .font("Helvetica")
@@ -189,6 +190,217 @@ export const renderReportPdf = async (spec, { logoUrl = RGSL_LOGO } = {}) => {
       .fillColor(MUTED)
       .text(spec.emptyText, M, y + 24, { width: W, align: "center" });
     y += 76;
+  } else if (isBlocks) {
+    const FR = [0.24, 0.2, 0.22, 0.18, 0.16];
+    const IN = 8;
+    const PW = (W - IN * 3) / 2;
+    const ARW = 18;
+    const LH = 11.5;
+    const flow = (parts, w) => {
+      doc.font("Helvetica").fontSize(8.5);
+      const items = [];
+      let x = 0;
+      let line = 0;
+      parts.forEach((p, i) => {
+        const pw = doc.widthOfString(p);
+        if (i > 0) {
+          if (x + ARW + pw > w && x > 0) {
+            line += 1;
+            x = 0;
+          }
+          items.push({ a: true, x, line });
+          x += ARW;
+        }
+        items.push({ t: p, x, line });
+        x += pw;
+      });
+      return { items, lines: line + 1 };
+    };
+    const kvH = (v, w, lbl, parts) => {
+      if (parts) return flow(parts, w - lbl).lines * LH + 2;
+      doc.font("Helvetica").fontSize(8.5);
+      return Math.max(10, doc.heightOfString(v, { width: w - lbl })) + 2;
+    };
+    const personH = (p, w) => {
+      doc.font("Helvetica-Bold").fontSize(9.5);
+      return (
+        doc.heightOfString(p.name, { width: w }) +
+        3 +
+        p.lines.reduce((a, l) => a + kvH(l.v, w, 62), 0)
+      );
+    };
+    const partyH = (box, w) =>
+      18 + box.people.reduce((a, p) => a + personH(p, w - 16) + 6, 0);
+    const drawKv = (k, v, x, yy, w, lbl, parts) => {
+      doc
+        .font("Helvetica")
+        .fontSize(7)
+        .fillColor(MUTED)
+        .text(k.toUpperCase(), x, yy + 1.5, {
+          width: lbl - 4,
+          lineBreak: false,
+        });
+      if (parts) {
+        const f = flow(parts, w - lbl);
+        f.items.forEach((it) => {
+          const ix = x + lbl + it.x;
+          const iy = yy + it.line * LH;
+          if (it.a) {
+            const cy = iy + 4.8;
+            doc
+              .moveTo(ix + 3, cy)
+              .lineTo(ix + ARW - 4, cy)
+              .lineWidth(0.9)
+              .strokeColor(GREEN)
+              .stroke();
+            doc
+              .moveTo(ix + ARW - 3, cy)
+              .lineTo(ix + ARW - 7.5, cy - 2.6)
+              .lineTo(ix + ARW - 7.5, cy + 2.6)
+              .closePath()
+              .fill(GREEN);
+          } else {
+            doc
+              .font("Helvetica")
+              .fontSize(8.5)
+              .fillColor(INK)
+              .text(it.t, ix, iy, { lineBreak: false });
+          }
+        });
+        return kvH(v, w, lbl, parts);
+      }
+      doc
+        .font("Helvetica")
+        .fontSize(8.5)
+        .fillColor(INK)
+        .text(v, x + lbl, yy, { width: w - lbl });
+      return kvH(v, w, lbl);
+    };
+
+    spec.blocks.forEach((b) => {
+      const hx = [];
+      let ax = M;
+      b.head.forEach((h, i) => {
+        hx.push([ax, W * FR[i]]);
+        ax += W * FR[i];
+      });
+      const headH =
+        Math.max(
+          ...b.head.map((h, i) => {
+            let t = 0;
+            h.lines.forEach((l) => {
+              setFont(doc, style(l));
+              t += doc.heightOfString(l.t, { width: hx[i][1] - PAD * 2 }) + 1.5;
+            });
+            return t;
+          }),
+        ) + 20;
+      const partiesH = Math.max(...b.parties.map((p) => partyH(p, PW)));
+      const factRows = [];
+      for (let i = 0; i < b.facts.length; i += 2)
+        factRows.push(b.facts.slice(i, i + 2));
+      const rowHs = factRows.map((row) =>
+        Math.max(...row.map(([, v, parts]) => kvH(v, PW, 70, parts))),
+      );
+      const factsH = rowHs.length ? rowHs.reduce((a, c) => a + c, 0) + 4 : 0;
+      const total = headH + IN + partiesH + (factsH ? IN + factsH : 0) + IN;
+
+      if (y + total > BOTTOM) {
+        doc.addPage();
+        y = M;
+      }
+
+      doc.roundedRect(M, y, W, total, 5).lineWidth(0.8).stroke(LINE);
+      doc.rect(M + 0.4, y + 0.4, W - 0.8, headH).fill(HEAD_BG);
+      b.head.forEach((h, i) => {
+        const [hxx, hw] = hx[i];
+        doc
+          .font("Helvetica-Bold")
+          .fontSize(6.5)
+          .fillColor(HEAD_INK)
+          .text(h.label.toUpperCase(), hxx + PAD, y + 5, {
+            width: hw - PAD * 2,
+            lineBreak: false,
+          });
+        let cy = y + 16;
+        h.lines.forEach((l) => {
+          const st = style(l);
+          setFont(doc, st).fillColor(st.color);
+          doc.text(l.t, hxx + PAD, cy, { width: hw - PAD * 2 });
+          cy += doc.heightOfString(l.t, { width: hw - PAD * 2 }) + 1.5;
+        });
+      });
+
+      const py = y + headH + IN;
+      b.parties.forEach((box, i) => {
+        const px = M + IN + i * (PW + IN);
+        doc
+          .roundedRect(px, py, PW, partiesH, 3)
+          .lineWidth(0.6)
+          .fillAndStroke(STRIPE, LINE);
+        doc
+          .font("Helvetica-Bold")
+          .fontSize(7)
+          .fillColor(GREEN)
+          .text(box.title.toUpperCase(), px + 8, py + 6, {
+            width: PW - 16,
+            lineBreak: false,
+          });
+        let cy = py + 18;
+        box.people.forEach((p, pi) => {
+          if (pi > 0) {
+            doc
+              .moveTo(px + 8, cy - 3)
+              .lineTo(px + PW - 8, cy - 3)
+              .lineWidth(0.4)
+              .strokeColor(LINE)
+              .stroke();
+          }
+          doc
+            .font("Helvetica-Bold")
+            .fontSize(9.5)
+            .fillColor(INK)
+            .text(p.name, px + 8, cy, { width: PW - 16 });
+          let ly = cy + doc.heightOfString(p.name, { width: PW - 16 }) + 3;
+          p.lines.forEach((l) => {
+            ly += drawKv(l.k, l.v, px + 8, ly, PW - 16, 62);
+          });
+          cy = ly + 6;
+        });
+      });
+
+      let fy = py + partiesH + IN;
+      factRows.forEach((row, ri) => {
+        row.forEach(([k, v, parts], ci) => {
+          drawKv(k, v, M + IN + ci * (PW + IN), fy, PW, 70, parts);
+        });
+        fy += rowHs[ri];
+      });
+
+      y += total + 8;
+    });
+
+    if (spec.totalCells) {
+      if (y + 26 > BOTTOM) {
+        doc.addPage();
+        y = M;
+      }
+      doc.rect(M, y, W, 24).fill(HEAD_BG);
+      doc
+        .font("Helvetica-Bold")
+        .fontSize(9)
+        .fillColor(INK)
+        .text(spec.totalLabel, M + PAD, y + 8, {
+          width: 300,
+          lineBreak: false,
+        });
+      doc.text(spec.totalCells.join("     "), M + PAD, y + 8, {
+        width: W - PAD * 2,
+        align: "right",
+        lineBreak: false,
+      });
+      y += 24 + 16;
+    }
   } else {
     drawHeader();
     spec.rows.forEach((cells, ri) => {

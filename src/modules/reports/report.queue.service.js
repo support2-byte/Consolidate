@@ -2,6 +2,7 @@ import pool from "../../db/pool.js";
 import logger from "../../lib/logger.js";
 import {
   generateRfdReport,
+  generateStatusReport,
   generateCollectionsReport,
 } from "./report.service.js";
 import {
@@ -10,7 +11,12 @@ import {
 } from "../zoho-invoices/zoho-invoice.controller.js";
 import { renderReportHtml } from "../../services/reports/reportTemplate.js";
 import { renderReportPdf } from "../../services/reports/reportPdf.js";
-import { rfdSpec, collectedSpec, dueSpec } from "../../services/reports/reportSpecs.js";
+import {
+  rfdSpec,
+  statusSpec,
+  collectedSpec,
+  dueSpec,
+} from "../../services/reports/reportSpecs.js";
 import {
   sendReportEmail,
   getReportRecipients,
@@ -33,8 +39,14 @@ export const REPORTS = {
       generateCollectionsReport(now, { ...o, view: "due" }),
     toSpec: dueSpec,
   },
+  status: {
+    tag: "STATUS-REPORT",
+    generate: generateStatusReport,
+    toSpec: statusSpec,
+  },
 };
 
+const DAILY_KEYS = ["rfd", "collected", "due"];
 const DUBAI_KEYS = ["rfd", "collected", "due"];
 
 const opts = () => ({
@@ -206,12 +218,14 @@ export const enqueueReportEmail = async ({
   bcc = [],
   subject,
   message,
+  statuses = [],
   queuedBy = null,
 }) => {
   const sync = await syncInvoicesBeforeReport({ budgetMs: 60_000 });
   const { built, pdfs, body, reportDay } = await buildReportEmail(
     keys,
     message,
+    { statuses },
   );
   const finalSubject = subject || `Daily Management Reports - ${reportDay}`;
 
@@ -356,7 +370,7 @@ const runDailyReportEmailOnce = async () => {
 
   await syncInvoicesBeforeReport({ budgetMs: 240_000 });
   const { built, pdfs, body, reportDay } = await buildReportEmail(
-    Object.keys(REPORTS),
+    DAILY_KEYS,
     "Please find attached the daily management reports.",
   );
   await sendReportEmail({

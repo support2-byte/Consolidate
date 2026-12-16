@@ -30,6 +30,8 @@ import {
   generateStorageReminders,
   resendStorageReminderEmail,
   deleteStorageReminderEmail,
+  getStorageReminderHistory,
+  getOrderStorage,
 } from "./storageReminder.controller.js";
 
 const router = express.Router();
@@ -172,6 +174,17 @@ router.delete(
 );
 
 router.get("/storage-reminder-emails", requireAuth, getStorageReminderEmails);
+router.get(
+  "/storage-reminder-emails/history",
+  requireAuth,
+  getStorageReminderHistory,
+);
+router.get(
+  "/storage-reminder-emails/order/:orderId",
+  requireAuth,
+  adminOnly,
+  getOrderStorage,
+);
 router.get(
   "/storage-reminder-emails/:id",
   requireAuth,
