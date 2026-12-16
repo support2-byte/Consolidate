@@ -36,7 +36,10 @@ const formatAddress = (addr) => {
 
 const listSql = ({ table, ref, name }) => `
   WITH p AS (
-    SELECT btrim(x.${ref}) AS zoho_id, x.order_id, x.${name} AS party_name, o.created_at
+    SELECT btrim(x.${ref}) AS zoho_id, x.order_id, x.${name} AS party_name, o.created_at,
+           NULLIF(btrim(x.cnic), '') AS cnic,
+           NULLIF(btrim(x.emirates_id), '') AS emirates_id,
+           NULLIF(btrim(x.passport_number), '') AS passport
       FROM ${table} x
       JOIN orders o ON o.id = x.order_id
      WHERE btrim(COALESCE(x.${ref}, '')) <> ''
@@ -45,7 +48,10 @@ const listSql = ({ table, ref, name }) => `
     SELECT zoho_id,
            COUNT(DISTINCT order_id)::int AS orders_count,
            MAX(created_at) AS last_order_at,
-           (array_agg(party_name ORDER BY created_at DESC))[1] AS party_name
+           (array_agg(party_name ORDER BY created_at DESC))[1] AS party_name,
+           (array_agg(cnic ORDER BY created_at DESC) FILTER (WHERE cnic IS NOT NULL))[1] AS cnic,
+           (array_agg(emirates_id ORDER BY created_at DESC) FILTER (WHERE emirates_id IS NOT NULL))[1] AS emirates_id,
+           (array_agg(passport ORDER BY created_at DESC) FILTER (WHERE passport IS NOT NULL))[1] AS passport
       FROM p
      GROUP BY zoho_id
   )
@@ -54,6 +60,10 @@ const listSql = ({ table, ref, name }) => `
          c.email,
          c.phone_number AS phone,
          c.status,
+         c.zoho_notes AS notes,
+         a.emirates_id AS "emiratesId",
+         a.cnic,
+         a.passport,
          a.orders_count AS "ordersCount",
          a.last_order_at AS "lastOrderAt"
     FROM agg a
@@ -76,7 +86,7 @@ const FINANCE_MAP_SQL = `
 
 const CUSTOMER_SQL = `
   SELECT zoho_id AS "zohoId", contact_name AS name, email, phone_number AS phone,
-         address, contact_type AS "contactType", status, created_time AS "createdTime"
+         address, zoho_notes AS notes, contact_type AS "contactType", status, created_time AS "createdTime"
     FROM customers
    WHERE zoho_id::text = $1`;
 
@@ -89,7 +99,10 @@ const SENDER_ORDERS_SQL = `
            o.tracking_id AS "trackingId",
            o.status,
            o.created_at AS "createdAt",
-           s.sender_name AS "partyName"
+           s.sender_name AS "partyName",
+           s.cnic,
+           s.emirates_id AS "emiratesId",
+           s.passport_number AS passport
       FROM senders s
       JOIN orders o ON o.id = s.order_id
      WHERE btrim(s.sender_ref) = $1
@@ -111,7 +124,10 @@ const RECEIVER_ORDERS_SQL = `
            r.eta,
            r.etd,
            r.total_number AS "totalNumber",
-           r.total_weight AS "totalWeight"
+           r.total_weight AS "totalWeight",
+           r.cnic,
+           r.emirates_id AS "emiratesId",
+           r.passport_number AS passport
       FROM receivers r
       JOIN orders o ON o.id = r.order_id
      WHERE btrim(r.receiver_ref) = $1
@@ -218,12 +234,24 @@ export const getCustomerPartyOverview = async (req, res) => {
     const fallbackName =
       asSender.rows[0]?.partyName || asReceiver.rows[0]?.partyName || null;
 
+    const newest = [...asSender.rows, ...asReceiver.rows].sort(
+      (a, b) => new Date(b.createdAt) - new Date(a.createdAt),
+    );
+    const latest = (key) => {
+      const hit = newest.find((o) => o[key] && String(o[key]).trim());
+      return hit ? String(hit[key]).trim() : null;
+    };
+
     const customer = {
       zohoId,
       name: row?.name || fallbackName,
       email: row?.email || null,
       phone: row?.phone || null,
       address: formatAddress(row?.address),
+      notes: row?.notes || null,
+      emiratesId: latest("emiratesId"),
+      cnic: latest("cnic"),
+      passport: latest("passport"),
       contactType: row?.contactType || null,
       status: row ? !!row.status : null,
       createdTime: row?.createdTime || null,
