@@ -1,13 +1,22 @@
 import pool from "../../db/pool.js";
 import logger from "../../lib/logger.js";
-import { queueStorageReminders } from "../../services/reminders/storageReminder.service.js";
+import {
+  loadOrderStorageItems,
+  queueStorageReminders,
+} from "../../services/reminders/storageReminder.service.js";
 import { sendStorageReminderById } from "../../services/reminders/storageReminderSender.js";
 
 const LIST_SQL = `SELECT q.id, q.order_number,
   concat_ws(' - ', NULLIF(btrim(oi.category), ''), NULLIF(btrim(oi.subcategory), '')) AS item,
   q.recipient_type, q.recipient_name, q.recipient_email,
+  (SELECT COUNT(*)::int FROM storage_reminder_email_queue h
+    WHERE h.status = 'sent'
+      AND lower(btrim(h.recipient_email)) = lower(btrim(q.recipient_email))) AS sent_count,
   to_char(q.rfd_date, 'YYYY-MM-DD') AS rfd_date,
-  q.pending_qty, q.elapsed_days, q.billable_days, q.accrued_amount,
+  q.pending_qty, q.elapsed_days,
+  CASE WHEN q.free_days IS NULL THEN NULL
+       ELSE GREATEST(q.free_days - COALESCE(q.elapsed_days, 0), 0) END AS free_days_left,
+  q.billable_days, q.accrued_amount,
   to_char(q.reminder_date, 'YYYY-MM-DD') AS reminder_date,
   q.status, q.attempts, q.last_error, q.created_at, q.sent_at,
   q.item_ref AS item_ref_tip
@@ -30,6 +39,105 @@ export const getStorageReminderEmails = async (req, res) => {
     return res
       .status(500)
       .json({ success: false, message: "Failed to load storage reminders" });
+  }
+};
+
+export const getStorageReminderHistory = async (req, res) => {
+  const email = String(req.query.email || "").trim();
+  if (!email) {
+    return res
+      .status(400)
+      .json({ success: false, message: "Recipient email is required" });
+  }
+  try {
+    const { rows } = await pool.query(
+      `SELECT q.id, q.order_number,
+        concat_ws(' - ', NULLIF(btrim(oi.category), ''), NULLIF(btrim(oi.subcategory), '')) AS item,
+        q.recipient_type, q.recipient_name, q.recipient_email,
+        q.pending_qty, q.billable_days, q.accrued_amount,
+        to_char(q.reminder_date, 'YYYY-MM-DD') AS reminder_date,
+        q.sent_at, q.queued_by
+        FROM storage_reminder_email_queue q
+        LEFT JOIN order_items oi ON oi.id = q.order_item_id
+        WHERE q.status = 'sent'
+          AND lower(btrim(q.recipient_email)) = lower($1)
+        ORDER BY q.sent_at DESC NULLS LAST, q.id DESC`,
+      [email],
+    );
+    return res.json({ success: true, rows });
+  } catch (err) {
+    logger.error("getStorageReminderHistory failed", { err: err.message });
+    return res
+      .status(500)
+      .json({ success: false, message: "Failed to load sent history" });
+  }
+};
+
+export const getOrderStorage = async (req, res) => {
+  const orderId = Number(req.params.orderId);
+  if (!Number.isInteger(orderId) || orderId <= 0) {
+    return res.status(400).json({ success: false, message: "Invalid order" });
+  }
+  try {
+    const [{ items, settings }, log] = await Promise.all([
+      loadOrderStorageItems(orderId),
+      pool.query(
+        `SELECT q.id, q.order_item_id, q.recipient_type, q.recipient_name,
+                q.recipient_email, q.pending_qty, q.billable_days,
+                q.accrued_amount, q.sent_at,
+                to_char(q.reminder_date, 'YYYY-MM-DD') AS reminder_date
+           FROM storage_reminder_email_queue q
+          WHERE q.order_id = $1 AND q.status = 'sent'
+          ORDER BY q.sent_at DESC NULLS LAST, q.id DESC`,
+        [orderId],
+      ),
+    ]);
+
+    const sentByItem = new Map();
+    for (const r of log.rows) {
+      const key = Number(r.order_item_id);
+      sentByItem.set(key, (sentByItem.get(key) || 0) + 1);
+    }
+
+    const rows = items.map((c) => ({
+      itemId: c.itemId,
+      receiverId: c.receiverId,
+      item: c.shipmentReference,
+      itemRef: c.itemRef,
+      unit: c.unit,
+      qty: c.qty,
+      weightKg: c.weightKg,
+      rfdDate: c.rfdDate,
+      elapsedDays: c.elapsedDays,
+      freeDays: c.freeDays,
+      freeDaysLeft: Math.max(c.freeDays - c.elapsedDays, 0),
+      freeEndDate: c.freeEndDay,
+      billableDays: c.billableDays,
+      rate: c.rate,
+      dailyCharge: c.dailyCharge,
+      accrued: c.accrued,
+      sentCount: sentByItem.get(c.itemId) || 0,
+    }));
+
+    return res.json({
+      success: true,
+      settings,
+      items: rows,
+      totals: {
+        qty: rows.reduce((s, r) => s + r.qty, 0),
+        dailyCharge: Number(
+          rows.reduce((s, r) => s + r.dailyCharge, 0).toFixed(2),
+        ),
+        accrued: Number(rows.reduce((s, r) => s + r.accrued, 0).toFixed(2)),
+        sent: log.rows.length,
+      },
+      log: log.rows,
+    });
+  } catch (err) {
+    logger.error("getOrderStorage failed", { err: err.message, orderId });
+    return res
+      .status(500)
+      .json({ success: false, message: "Failed to load storage details" });
   }
 };
 

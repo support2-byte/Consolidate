@@ -7,6 +7,8 @@ const adminOnly = requireRole("super admin", "admin");
 
 router.get("/rfd-outstanding", requireAuth, adminOnly, previewReport("rfd"));
 router.get("/rfd-outstanding/pdf", requireAuth, adminOnly, pdfReport("rfd"));
+router.get("/status", requireAuth, adminOnly, previewReport("status"));
+router.get("/status/pdf", requireAuth, adminOnly, pdfReport("status"));
 router.get("/collected", requireAuth, adminOnly, previewReport("collected"));
 router.get("/collected/pdf", requireAuth, adminOnly, pdfReport("collected"));
 router.get("/due", requireAuth, adminOnly, previewReport("due"));

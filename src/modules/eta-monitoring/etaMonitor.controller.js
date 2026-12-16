@@ -6,10 +6,10 @@ import { ETA_PROTECTED_STATUSES } from "../../services/orders/statusSync.js";
 import {
   runEtaMonitor,
   MAX_GRACE,
-  IDLE_SQL,
-  CHECK_AFTER_SQL,
+  WINDOW_DAYS,
   FINAL_STATUSES,
-  ETA_REACHED_SQL,
+  EXCLUDED_STATUSES,
+  EXCLUDED_LIST_SQL,
 } from "./etaMonitor.service.js";
 
 const CONSIGNMENT_FINAL = ["Delivered", "Cancelled"];
@@ -30,12 +30,33 @@ const fail = (res, err, msg) => {
 const sqlList = (list) =>
   list.map((s) => `'${s.replace(/'/g, "''")}'`).join(", ");
 
-const FINAL_LIST_SQL = sqlList(FINAL_STATUSES);
-const CONSIGNMENT_FINAL_SQL = sqlList(CONSIGNMENT_FINAL);
+const CONSIGNMENT_EXCLUDED_SQL = sqlList([
+  ...CONSIGNMENT_FINAL,
+  "Ready for Delivery",
+  "Shipment Delivered",
+]);
 
-const NEEDS_ATTENTION_SQL = `(m.is_delayed = false
-  AND m.status_snapshot NOT IN (${FINAL_LIST_SQL})
-  AND ${IDLE_SQL} >= ${CHECK_AFTER_SQL})`;
+const DAYS_LEFT_SQL = `(eta_latest(m.order_item_id)::date - CURRENT_DATE)`;
+
+const bucketCond = (bucket, daysExpr) => {
+  if (bucket === "overdue") return `${daysExpr} < 0`;
+  if (/^\d+$/.test(bucket) && Number(bucket) <= WINDOW_DAYS)
+    return `${daysExpr} = ${Number(bucket)}`;
+  return "";
+};
+
+const bucketCounts = (daysExpr, idExpr) =>
+  [
+    `COUNT(DISTINCT ${idExpr}) FILTER (WHERE ${daysExpr} < 0)::int AS overdue`,
+    ...Array.from(
+      { length: WINDOW_DAYS + 1 },
+      (_, d) =>
+        `COUNT(DISTINCT ${idExpr}) FILTER (WHERE ${daysExpr} = ${d})::int AS d${d}`,
+    ),
+  ].join(", ");
+
+const withCond = (where, cond) =>
+  !cond ? where : where ? `${where} AND ${cond}` : `WHERE ${cond}`;
 
 const buildFilter = (req, statusCol, searchCols) => {
   const params = [];
@@ -125,15 +146,11 @@ const activeItemsSql = (where) => `
   ) cs ON true
   WHERE x.action_type = 'ASSIGN'`;
 
-const SLOT_OPEN_SQL = `(COALESCE(a.slot_status, '') NOT IN (${FINAL_LIST_SQL}))`;
-
-const CONSIGNMENT_FLAGGED_CTE = `
+const CONSIGNMENT_BASE_CTE = `
   WITH active AS (${activeItemsSql("")}),
   agg AS (
     SELECT a.consignment_id,
            COUNT(*)::int AS total_items,
-           COUNT(*) FILTER (WHERE ${SLOT_OPEN_SQL} AND ${NEEDS_ATTENTION_SQL})::int AS needs_attention_items,
-           COUNT(*) FILTER (WHERE ${SLOT_OPEN_SQL} AND ${ETA_REACHED_SQL})::int AS eta_reached_items,
            string_agg(concat_ws(' ', o.rgl_booking_number, o.booking_ref, oi.item_ref, r.receiver_name), ' ') AS search_text
     FROM active a
     JOIN eta_monitor m ON m.order_item_id = a.detail_id
@@ -147,21 +164,14 @@ const CONSIGNMENT_FLAGGED_CTE = `
            c.consignment_number,
            c.status::text AS status,
            c.eta::date::text AS eta,
+           (c.eta::date - CURRENT_DATE) AS days_left,
            COALESCE(g.total_items, 0) AS total_items,
-           COALESCE(g.needs_attention_items, 0) AS needs_attention_items,
-           COALESCE(g.eta_reached_items, 0) AS eta_reached_items,
            COALESCE(g.search_text, '') AS search_text,
-           COALESCE(cm.is_delayed AND cm.status_snapshot = c.status::text, false) AS is_delayed,
-           (c.status::text NOT IN (${CONSIGNMENT_FINAL_SQL})) AS is_open
+           COALESCE(cm.is_delayed AND cm.status_snapshot = c.status::text, false) AS is_delayed
     FROM consignments c
     LEFT JOIN agg g ON g.consignment_id = c.id
     LEFT JOIN eta_consignment_monitor cm ON cm.consignment_id = c.id
-  ),
-  flagged AS (
-    SELECT b.*,
-           (b.is_open AND NOT b.is_delayed AND b.needs_attention_items > 0) AS needs_attention,
-           (b.is_open AND b.eta_reached_items > 0) AS eta_reached
-    FROM base b
+    WHERE c.status::text NOT IN (${CONSIGNMENT_EXCLUDED_SQL})
   )`;
 
 const parseConsignmentId = (req, res) => {
@@ -175,15 +185,19 @@ const parseConsignmentId = (req, res) => {
 
 export const getStatusOptions = async (req, res) => {
   try {
-    const { rows } = await pool.query(`
-      SELECT x.s AS status
-      FROM (
-        SELECT status_snapshot AS s FROM eta_monitor
-        UNION
-        SELECT status FROM eta_monitor_log WHERE status IS NOT NULL
-      ) x
-      LEFT JOIN statuses st ON st.order_status = x.s
-      ORDER BY COALESCE(st.sorting_number, 9999), x.s`);
+    const includeAll = req.query.scope === "log";
+    const { rows } = await pool.query(
+      `SELECT x.s AS status
+       FROM (
+         SELECT status_snapshot AS s FROM eta_monitor
+         UNION
+         SELECT status FROM eta_monitor_log WHERE status IS NOT NULL
+       ) x
+       LEFT JOIN statuses st ON st.order_status = x.s
+       ${includeAll ? "" : "WHERE x.s <> ALL($1::text[])"}
+       ORDER BY COALESCE(st.sorting_number, 9999), x.s`,
+      includeAll ? [] : [EXCLUDED_STATUSES],
+    );
     return res.json({ success: true, statuses: rows.map((r) => r.status) });
   } catch (err) {
     return fail(res, err, "eta status options");
@@ -356,41 +370,28 @@ export const getMonitorItems = async (req, res) => {
       "oi.item_ref",
       "r.receiver_name",
     ]);
+    conds.push(`m.status_snapshot NOT IN (${EXCLUDED_LIST_SQL})`);
     addEtaRange(req, params, conds, "eta_latest(m.order_item_id)");
 
-    const baseWhere = conds.length ? `WHERE ${conds.join(" AND ")}` : "";
-    const baseParams = [...params];
-
-    const flag = (req.query.flag || "").trim();
-    const flagCond =
-      flag === "needs_attention"
-        ? NEEDS_ATTENTION_SQL
-        : flag === "eta_reached"
-          ? ETA_REACHED_SQL
-          : "";
-    const where = flagCond
-      ? baseWhere
-        ? `${baseWhere} AND ${flagCond}`
-        : `WHERE ${flagCond}`
-      : baseWhere;
+    const baseWhere = `WHERE ${conds.join(" AND ")}`;
+    const bucket = (req.query.bucket || "").trim();
+    const where = withCond(baseWhere, bucketCond(bucket, DAYS_LEFT_SQL));
 
     const baseFrom = `FROM eta_monitor m
       JOIN order_items oi ON oi.id = m.order_item_id
       JOIN receivers r ON r.id = oi.receiver_id
       JOIN orders o ON o.id = r.order_id`;
 
-    const [rows, count, flagCounts] = await Promise.all([
+    const [rows, count, bucketCountsRow] = await Promise.all([
       pool.query(
         `SELECT m.order_item_id, oi.order_id, o.rgl_booking_number, o.booking_ref,
                 oi.item_ref, r.receiver_name,
                 m.status_snapshot AS status,
-                (CURRENT_DATE - m.status_since::date) AS days_in_status,
                 m.grace_used, m.is_delayed, m.delayed_reason,
                 (SELECT COALESCE(s.grace_days, 0) FROM statuses s
                   WHERE s.order_status = m.status_snapshot LIMIT 1) AS grace_days,
                 eta_latest(m.order_item_id) AS eta,
-                COALESCE(${NEEDS_ATTENTION_SQL}, false) AS needs_attention,
-                COALESCE(${ETA_REACHED_SQL}, false) AS eta_reached,
+                ${DAYS_LEFT_SQL} AS days_left,
                 (SELECT COALESCE(jsonb_agg(DISTINCT jsonb_build_object('cid', x.cid, 'container_number', cm.container_number)), '[]'::jsonb)
                    FROM (
                      SELECT DISTINCT ON (h.cid, h.consignment_id) h.cid, h.action_type
@@ -402,17 +403,17 @@ export const getMonitorItems = async (req, res) => {
                   WHERE x.action_type = 'ASSIGN') AS containers
          ${baseFrom}
          ${where}
-         ORDER BY ${IDLE_SQL} DESC, m.order_item_id DESC
+         ORDER BY MIN(${DAYS_LEFT_SQL}) OVER (PARTITION BY o.id) ASC NULLS LAST,
+                  o.id DESC, ${DAYS_LEFT_SQL} ASC NULLS LAST, m.order_item_id DESC
          LIMIT $${params.length + 1} OFFSET $${params.length + 2}`,
         [...params, limit, offset],
       ),
       pool.query(`SELECT COUNT(*) ${baseFrom} ${where}`, params),
       pool.query(
-        `SELECT COUNT(*) FILTER (WHERE ${NEEDS_ATTENTION_SQL})::int AS needs_attention,
-                COUNT(*) FILTER (WHERE ${ETA_REACHED_SQL})::int AS eta_reached
+        `SELECT ${bucketCounts(DAYS_LEFT_SQL, "o.id")}
          ${baseFrom}
          ${baseWhere}`,
-        baseParams,
+        params,
       ),
     ]);
 
@@ -420,7 +421,7 @@ export const getMonitorItems = async (req, res) => {
       success: true,
       rows: rows.rows,
       total: Number(count.rows[0].count),
-      counts: flagCounts.rows[0],
+      counts: bucketCountsRow.rows[0],
     });
   } catch (err) {
     return fail(res, err, "eta monitor items");
@@ -448,34 +449,27 @@ export const getMonitorConsignments = async (req, res) => {
     addEtaRange(req, params, conds, "eta");
 
     const baseWhere = `WHERE ${conds.join(" AND ")}`;
-    const baseParams = [...params];
+    const bucket = (req.query.bucket || "").trim();
+    const where = withCond(baseWhere, bucketCond(bucket, "days_left"));
 
-    const flag = (req.query.flag || "").trim();
-    const where =
-      flag === "needs_attention" || flag === "eta_reached"
-        ? `${baseWhere} AND ${flag}`
-        : baseWhere;
-
-    const [rows, count, flagCounts] = await Promise.all([
+    const [rows, count, bucketCountsRow] = await Promise.all([
       pool.query(
-        `${CONSIGNMENT_FLAGGED_CTE}
-         SELECT id, consignment_number, status, eta, total_items, needs_attention_items,
-                eta_reached_items, is_delayed, is_open, needs_attention, eta_reached
-         FROM flagged ${where}
-         ORDER BY needs_attention DESC, eta_reached DESC, id DESC
+        `${CONSIGNMENT_BASE_CTE}
+         SELECT id, consignment_number, status, eta, days_left, total_items, is_delayed
+         FROM base ${where}
+         ORDER BY days_left ASC NULLS LAST, id DESC
          LIMIT $${params.length + 1} OFFSET $${params.length + 2}`,
         [...params, limit, offset],
       ),
       pool.query(
-        `${CONSIGNMENT_FLAGGED_CTE} SELECT COUNT(*) FROM flagged ${where}`,
+        `${CONSIGNMENT_BASE_CTE} SELECT COUNT(*) FROM base ${where}`,
         params,
       ),
       pool.query(
-        `${CONSIGNMENT_FLAGGED_CTE}
-         SELECT COUNT(*) FILTER (WHERE needs_attention)::int AS needs_attention,
-                COUNT(*) FILTER (WHERE eta_reached)::int AS eta_reached
-         FROM flagged ${baseWhere}`,
-        baseParams,
+        `${CONSIGNMENT_BASE_CTE}
+         SELECT ${bucketCounts("days_left", "id")}
+         FROM base ${baseWhere}`,
+        params,
       ),
     ]);
 
@@ -488,8 +482,10 @@ export const getMonitorConsignments = async (req, res) => {
                 oi.item_ref, r.receiver_name,
                 COALESCE(a.slot_status, m.status_snapshot) AS status, m.is_delayed,
                 COALESCE(a.slot_eta, eta_latest(m.order_item_id)) AS eta,
-                COALESCE(${SLOT_OPEN_SQL} AND ${NEEDS_ATTENTION_SQL}, false) AS needs_attention,
-                COALESCE(${SLOT_OPEN_SQL} AND ${ETA_REACHED_SQL}, false) AS eta_reached
+                CASE WHEN COALESCE(a.slot_status, m.status_snapshot) IN (${EXCLUDED_LIST_SQL})
+                     THEN NULL
+                     ELSE (COALESCE(a.slot_eta, eta_latest(m.order_item_id)::date) - CURRENT_DATE)
+                END AS days_left
          FROM active a
          JOIN eta_monitor m ON m.order_item_id = a.detail_id
          JOIN order_items oi ON oi.id = m.order_item_id
@@ -512,7 +508,7 @@ export const getMonitorConsignments = async (req, res) => {
         items: itemsByConsignment.get(r.id) || [],
       })),
       total: Number(count.rows[0].count),
-      counts: flagCounts.rows[0],
+      counts: bucketCountsRow.rows[0],
     });
   } catch (err) {
     return fail(res, err, "eta monitor consignments");
