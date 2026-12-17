@@ -589,8 +589,8 @@ export async function getConsignments(req, res) {
     }
 
     if (String(voyage).trim()) {
-      whereClauses.push(`cons.voyage ILIKE $${queryParams.length + 1}`);
-      queryParams.push(`%${String(voyage).trim()}%`);
+      whereClauses.push(`btrim(cons.voyage) = $${queryParams.length + 1}`);
+      queryParams.push(String(voyage).trim());
     }
 
     const dateColumn = date_field === "eta" ? "cons.eta" : "cons.created_at";
@@ -634,7 +634,19 @@ export async function getConsignments(req, res) {
       ...r,
       can_edit: canEditConsignmentRow(req.user, r, ranks),
     }));
-    res.json({ data, total });
+    let voyages = [];
+    if (String(vessel_id).trim()) {
+      const voyageRes = await pool.query(
+        `SELECT DISTINCT btrim(voyage) AS voyage
+         FROM consignments
+         WHERE vessel::text = $1 AND btrim(COALESCE(voyage, '')) <> ''
+         ORDER BY voyage`,
+        [String(vessel_id).trim()],
+      );
+      voyages = voyageRes.rows.map((r) => r.voyage);
+    }
+
+    res.json({ data, total, voyages });
   } catch (err) {
     console.error("Error fetching consignments:", err);
     res.status(500).json({ error: "Failed to fetch consignments" });
