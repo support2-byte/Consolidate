@@ -360,7 +360,7 @@ export const getOrders = async (req, res) => {
 
       ${whereClause}
 
-      ORDER BY o.created_at DESC
+      ORDER BY o.id DESC
 
       LIMIT $${params.length + 1}
       OFFSET $${params.length + 2}

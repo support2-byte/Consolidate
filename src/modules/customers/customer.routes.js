@@ -445,7 +445,7 @@ router.get("/parties/:role", requireAuth, getCustomerParties);
 router.get(
   "/finance/parties",
   requireAuth,
-  requireRole("super admin", "admin"),
+  requireRole("super admin", "admin", "accounts"),
   getPartyFinanceMap,
 );
 router.get("/:zoho_id/overview", requireAuth, getCustomerPartyOverview);
