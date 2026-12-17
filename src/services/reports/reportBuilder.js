@@ -420,6 +420,7 @@ export const buildStatusReport = ({
     consignments: new Set(
       list.filter((r) => r.consignment).map((r) => consKey(r.consignment)),
     ).size,
+    containers: new Set(list.flatMap((r) => r.containers)).size,
     packages: list.reduce((a, r) => a + r.pkgs, 0),
     weightKg: list.reduce((a, r) => a + r.kgs, 0),
     overdueOrders: new Set(list.filter(isOverdue).map((r) => r.orderId)).size,

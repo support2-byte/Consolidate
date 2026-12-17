@@ -6,7 +6,7 @@ import {
 } from "../../services/reminders/storageReminder.service.js";
 import { sendStorageReminderById } from "../../services/reminders/storageReminderSender.js";
 
-const LIST_SQL = `SELECT q.id, q.order_number,
+const LIST_SQL = `SELECT q.id, q.order_id, q.order_number,
   concat_ws(' - ', NULLIF(btrim(oi.category), ''), NULLIF(btrim(oi.subcategory), '')) AS item,
   q.recipient_type, q.recipient_name, q.recipient_email,
   (SELECT COUNT(*)::int FROM storage_reminder_email_queue h
@@ -168,7 +168,7 @@ export const generateStorageReminders = async (req, res) => {
     });
     return res.json({
       success: true,
-      message: `Queued ${summary.queued} new and refreshed ${summary.refreshed} pending reminder(s). ${summary.alreadyQueued} already sent today, ${summary.noEmail} without an email address, ${summary.duplicateEmail} skipped as duplicate email.`,
+      message: `Queued ${summary.queued} new and refreshed ${summary.refreshed} pending reminder(s). ${summary.alreadyQueued} already sent today, ${summary.noEmail} without an email address, ${summary.duplicateEmail} skipped as duplicate email, ${summary.skippedCollected} pending skipped because the cargo was collected.`,
       summary,
     });
   } catch (err) {

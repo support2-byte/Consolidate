@@ -232,7 +232,7 @@ const factList = (r) => {
 
 const statusTitle = () => "Status Report";
 
-const createdRangeText = (from, to) => {
+const dateRangeText = (from, to) => {
   if (from && to) return `${fmtDay(from)} to ${fmtDay(to)}`;
   if (from) return `from ${fmtDay(from)}`;
   if (to) return `up to ${fmtDay(to)}`;
@@ -248,6 +248,7 @@ export const statusSpec = (
   const numbers = (a) => [
     int(a.orders),
     int(a.consignments),
+    int(a.containers),
     int(a.packages),
     int(Math.round(a.weightKg)),
     int(a.overdueOrders),
@@ -259,6 +260,7 @@ export const statusSpec = (
   const zero = {
     orders: 0,
     consignments: 0,
+    containers: 0,
     packages: 0,
     weightKg: 0,
     overdueOrders: 0,
@@ -269,7 +271,13 @@ export const statusSpec = (
     kind: "status",
     layout: "blocks",
     title: statusTitle(filter),
-    subtitle: `Status: ${statusFilterText(filter)}  ·  Order created: ${createdRangeText(report.createdFrom, report.createdTo)}`,
+    subtitle: [
+      `Status: ${statusFilterText(filter)}`,
+      (report.createdFrom || report.createdTo) &&
+        `Order created: ${dateRangeText(report.createdFrom, report.createdTo)}`,
+    ]
+      .filter(Boolean)
+      .join("  ·  "),
     generatedAt: report.generatedAt,
     warehouseLabel,
     tiles: multi
@@ -277,6 +285,7 @@ export const statusSpec = (
       : [
           { label: "Orders", value: int(t.orders) },
           { label: "Consignments", value: int(t.consignments) },
+          { label: "Containers", value: int(t.containers) },
           { label: "Packages", value: int(t.packages) },
           { label: "Weight (KG)", value: int(Math.round(t.weightKg)) },
           { label: "Orders past ETA", value: int(t.overdueOrders), warn: true },
@@ -288,6 +297,7 @@ export const statusSpec = (
             "Status",
             "Orders",
             "Consignments",
+            "Containers",
             "Packages",
             "Weight (KG)",
             "Past ETA",
@@ -323,7 +333,7 @@ export const statusSpec = (
     ],
     footnote:
       "Each order is listed under its current status. Status date is when the item entered that status; ETA is the tracking ETA recorded for it (the RFD or Delivered date for those statuses). Packages and weight are the full order quantities. Party details show only what is recorded.",
-    emptyText: "No orders match the selected statuses and created date range.",
+    emptyText: "No orders match the selected statuses and date ranges.",
     subject: `${statusTitle(filter)} - ${fmtDay(report.reportDate)} (${plural(t.orders, "order", "orders")})`,
     fileName: `Status-Report-${report.reportDate}.pdf`,
   };

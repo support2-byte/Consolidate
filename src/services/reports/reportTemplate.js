@@ -87,7 +87,7 @@ const sumHtml = (sm) =>
         `<tr>${r
           .map(
             (c, i) =>
-              `<td${i ? ` class="num${i === 5 && c !== "0" ? " red" : ""}"` : ""}>${esc(c)}</td>`,
+              `<td${i ? ` class="num${i === 6 && c !== "0" ? " red" : ""}"` : ""}>${esc(c)}</td>`,
           )
           .join("")}</tr>`,
     )

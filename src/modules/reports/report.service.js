@@ -633,7 +633,12 @@ export const generateStatusReport = async (
     orders: report.tiles.orders,
     ms: Date.now() - t0,
   });
-  return { ...report, statusFilter: selected, createdFrom, createdTo };
+  return {
+    ...report,
+    statusFilter: selected,
+    createdFrom,
+    createdTo,
+  };
 };
 
 const DUE_LOOKBACK_DAYS = Math.max(
