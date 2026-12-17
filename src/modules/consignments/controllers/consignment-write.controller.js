@@ -19,6 +19,7 @@ import {
   syncZohoOnInTransit,
 } from "./consignment.shared.js";
 import { getStatusColor } from "./consignment-read.controller.js";
+import { resolveVesselId } from "../../../services/consignments/resolveVesselId.js";
 
 function isValidDate(dateString) {
   if (!dateString) return false;
@@ -211,6 +212,7 @@ export async function createConsignment(req, res) {
       consignment_value: data.consignment_value || data.consignmentValue || 0,
       payment_type: data.payment_type || data.paymentType || "Collect",
       vessel: data.vessel ? parseInt(data.vessel) : null,
+      vessel_name: String(data.vessel_name || "").trim(),
       voyage: data.voyage || "",
       eta: data.eta?.trim() || null,
       shipping_line: data.shipping_line || data.shippingLine || "",
@@ -281,16 +283,22 @@ export async function createConsignment(req, res) {
       orders: JSON.stringify(input.orders),
     };
 
-    const keys = Object.keys(dbData);
-    const values = Object.values(dbData);
-    const placeholders = keys.map((_, i) => `$${i + 1}`).join(", ");
-    const columns = keys.join(", ");
-    const insertQuery = `INSERT INTO consignments (${columns}) VALUES (${placeholders}) RETURNING *`;
-
     let newConsignment = null;
     let ccNew = [];
 
     await withTransaction(async (client) => {
+      dbData.vessel = await resolveVesselId(
+        client,
+        input.vessel,
+        input.vessel_name,
+      );
+
+      const keys = Object.keys(dbData);
+      const values = Object.values(dbData);
+      const placeholders = keys.map((_, i) => `$${i + 1}`).join(", ");
+      const columns = keys.join(", ");
+      const insertQuery = `INSERT INTO consignments (${columns}) VALUES (${placeholders}) RETURNING *`;
+
       const result = await withUserAudit(req, client, insertQuery, values);
       newConsignment = result.rows[0];
 

@@ -416,7 +416,17 @@ export const queueStorageReminders = async ({
     [today],
   );
 
+  const { rowCount: skippedCollected } = await pool.query(
+    `UPDATE storage_reminder_email_queue
+        SET status = 'skipped',
+            last_error = 'Collected or no longer eligible for storage reminders'
+      WHERE status = 'pending'
+        AND NOT (order_item_id = ANY($1::int[]))`,
+    [candidates.map((c) => c.itemId)],
+  );
+
   const summary = {
+    skippedCollected,
     date: today,
     rate: settings.rate,
     freeDays: settings.freeDays,

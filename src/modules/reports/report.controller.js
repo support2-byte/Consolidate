@@ -42,12 +42,19 @@ const cleanDate = (v) => {
     : null;
 };
 
+const dateRange = (from, to) => {
+  const a = cleanDate(from);
+  const b = cleanDate(to);
+  return a && b && a > b ? [b, a] : [a, b];
+};
+
 const statusOpts = (src = {}) => {
-  let createdFrom = cleanDate(src.createdFrom);
-  let createdTo = cleanDate(src.createdTo);
-  if (createdFrom && createdTo && createdFrom > createdTo)
-    [createdFrom, createdTo] = [createdTo, createdFrom];
-  return { statuses: cleanStatuses(src.statuses), createdFrom, createdTo };
+  const [createdFrom, createdTo] = dateRange(src.createdFrom, src.createdTo);
+  return {
+    statuses: cleanStatuses(src.statuses),
+    createdFrom,
+    createdTo,
+  };
 };
 
 const cleanStatuses = (v) =>

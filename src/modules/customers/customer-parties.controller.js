@@ -36,10 +36,7 @@ const formatAddress = (addr) => {
 
 const listSql = ({ table, ref, name }) => `
   WITH p AS (
-    SELECT btrim(x.${ref}) AS zoho_id, x.order_id, x.${name} AS party_name, o.created_at,
-           NULLIF(btrim(x.cnic), '') AS cnic,
-           NULLIF(btrim(x.emirates_id), '') AS emirates_id,
-           NULLIF(btrim(x.passport_number), '') AS passport
+    SELECT btrim(x.${ref}) AS zoho_id, x.order_id, x.${name} AS party_name, o.created_at
       FROM ${table} x
       JOIN orders o ON o.id = x.order_id
      WHERE btrim(COALESCE(x.${ref}, '')) <> ''
@@ -48,10 +45,7 @@ const listSql = ({ table, ref, name }) => `
     SELECT zoho_id,
            COUNT(DISTINCT order_id)::int AS orders_count,
            MAX(created_at) AS last_order_at,
-           (array_agg(party_name ORDER BY created_at DESC))[1] AS party_name,
-           (array_agg(cnic ORDER BY created_at DESC) FILTER (WHERE cnic IS NOT NULL))[1] AS cnic,
-           (array_agg(emirates_id ORDER BY created_at DESC) FILTER (WHERE emirates_id IS NOT NULL))[1] AS emirates_id,
-           (array_agg(passport ORDER BY created_at DESC) FILTER (WHERE passport IS NOT NULL))[1] AS passport
+           (array_agg(party_name ORDER BY created_at DESC))[1] AS party_name
       FROM p
      GROUP BY zoho_id
   )
@@ -60,10 +54,6 @@ const listSql = ({ table, ref, name }) => `
          c.email,
          c.phone_number AS phone,
          c.status,
-         c.zoho_notes AS notes,
-         a.emirates_id AS "emiratesId",
-         a.cnic,
-         a.passport,
          a.orders_count AS "ordersCount",
          a.last_order_at AS "lastOrderAt"
     FROM agg a
@@ -102,7 +92,14 @@ const SENDER_ORDERS_SQL = `
            s.sender_name AS "partyName",
            s.cnic,
            s.emirates_id AS "emiratesId",
-           s.passport_number AS passport
+           s.passport_number AS passport,
+           (SELECT COALESCE(jsonb_agg(DISTINCT jsonb_build_object(
+                      'zohoId', NULLIF(btrim(r2.receiver_ref), ''),
+                      'name', NULLIF(btrim(r2.receiver_name), ''))), '[]'::jsonb)
+              FROM receivers r2
+             WHERE r2.order_id = o.id
+               AND (NULLIF(btrim(r2.receiver_ref), '') IS NOT NULL
+                    OR NULLIF(btrim(r2.receiver_name), '') IS NOT NULL)) AS counterparties
       FROM senders s
       JOIN orders o ON o.id = s.order_id
      WHERE btrim(s.sender_ref) = $1
@@ -127,7 +124,14 @@ const RECEIVER_ORDERS_SQL = `
            r.total_weight AS "totalWeight",
            r.cnic,
            r.emirates_id AS "emiratesId",
-           r.passport_number AS passport
+           r.passport_number AS passport,
+           (SELECT COALESCE(jsonb_agg(DISTINCT jsonb_build_object(
+                      'zohoId', NULLIF(btrim(s2.sender_ref), ''),
+                      'name', NULLIF(btrim(s2.sender_name), ''))), '[]'::jsonb)
+              FROM senders s2
+             WHERE s2.order_id = o.id
+               AND (NULLIF(btrim(s2.sender_ref), '') IS NOT NULL
+                    OR NULLIF(btrim(s2.sender_name), '') IS NOT NULL)) AS counterparties
       FROM receivers r
       JOIN orders o ON o.id = r.order_id
      WHERE btrim(r.receiver_ref) = $1

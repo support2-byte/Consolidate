@@ -132,7 +132,7 @@ export const renderReportPdf = async (spec, { logoUrl = RGSL_LOGO } = {}) => {
     const sm = spec.summary;
     const RH = 20;
     const NW = 84;
-    const SW = W - NW * 5;
+    const SW = W - NW * 6;
     if (y + RH * (sm.rows.length + 2) + 24 > BOTTOM) {
       doc.addPage();
       y = M;
@@ -161,7 +161,7 @@ export const renderReportPdf = async (spec, { logoUrl = RGSL_LOGO } = {}) => {
       if (bold) doc.rect(M, y, W, RH).fill(HEAD_BG);
       row.forEach((c, i) => {
         const cx = i === 0 ? M : M + SW + (i - 1) * NW;
-        const late = i === 5 && c !== "0";
+        const late = i === 6 && c !== "0";
         doc
           .font(bold || i === 0 ? "Helvetica-Bold" : "Helvetica")
           .fontSize(9)
