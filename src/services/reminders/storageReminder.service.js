@@ -9,7 +9,7 @@ import {
 } from "./storageReminderEmail.js";
 
 export const DEFAULT_STORAGE_RATE_AED = 50;
-export const SEND_AFTER_DAYS = 3;
+export const SEND_AFTER_DAYS = 0;
 
 const RATE_KEY = /^storage[\s_-]*rate$/i;
 const FREE_DAYS_KEY = /^(storage[\s_-]*)?free[\s_-]*(storage[\s_-]*)?days$/i;
@@ -277,6 +277,7 @@ export const evaluateItem = ({
     showCharges: billableDays > 0 && rate > 0,
     showFreeNotice: billableDays === 0,
     freeEndDay: addDays(oldest.day, freeDays),
+    freeDaysLeft: Math.max(0, freeDays - oldest.days),
     consignmentCount: numbers.size ? String(numbers.size) : "-",
   };
 };
@@ -369,6 +370,10 @@ export const buildStorageReminderValues = (c, recipient, today) => ({
   Elapsed_Days: String(c.elapsedDays),
   Free_Days: String(c.freeDays),
   Free_End_Date: formatDay(c.freeEndDay),
+  Free_Days_Left_Text:
+    c.freeDaysLeft > 0
+      ? `${c.freeDaysLeft} free day${c.freeDaysLeft === 1 ? "" : "s"} remaining.`
+      : "Today is your last free storage day.",
   Billable_Days: String(c.billableDays),
   Daily_Storage_AED: money(c.dailyCharge),
   Accrued_Storage_AED: money(c.accrued),
