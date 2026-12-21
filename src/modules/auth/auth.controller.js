@@ -11,9 +11,15 @@ import {
   clearAuthCookies,
 } from "./auth.session.js";
 
+const normalizeEmail = (value) =>
+  String(value ?? "")
+    .trim()
+    .toLowerCase();
+
 export async function login(req, res) {
   try {
-    const { email, password } = req.body;
+    const { password } = req.body;
+    const email = normalizeEmail(req.body.email);
 
     if (!email || !password) {
       logger.warn("Login attempt with missing fields");
@@ -28,7 +34,7 @@ export async function login(req, res) {
       `SELECT u.id, u.email, u.password_hash, u.active, u.role AS role_id, r.name AS role_name
        FROM users u
        JOIN roles r ON r.id = u.role
-       WHERE u.email = $1`,
+       WHERE LOWER(u.email) = $1`,
       [email],
     );
 
@@ -235,7 +241,8 @@ export async function getUsers(req, res) {
 
 export async function createUser(req, res) {
   try {
-    const { email, password, name, roleId, active } = req.body;
+    const { password, name, roleId, active } = req.body;
+    const email = normalizeEmail(req.body.email);
 
     if (!email || !password || !roleId) {
       logger.warn("Create user attempt with missing fields", {
@@ -263,9 +270,10 @@ export async function createUser(req, res) {
       });
     }
 
-    const existing = await pool.query("SELECT id FROM users WHERE email = $1", [
-      email,
-    ]);
+    const existing = await pool.query(
+      "SELECT id FROM users WHERE LOWER(email) = $1",
+      [email],
+    );
 
     if (existing.rows.length > 0) {
       logger.warn("Create user attempt with already-taken email", {
@@ -319,7 +327,29 @@ export async function updateUser(req, res) {
     const params = [];
 
     if (email !== undefined) {
-      params.push(email);
+      const normalizedEmail = normalizeEmail(email);
+
+      if (!normalizedEmail) {
+        return res.status(400).json({
+          success: false,
+          error: "VALIDATION_ERROR",
+          message: "Email cannot be empty",
+        });
+      }
+
+      const existing = await pool.query(
+        "SELECT id FROM users WHERE LOWER(email) = $1 AND id <> $2",
+        [normalizedEmail, id],
+      );
+
+      if (existing.rows.length > 0) {
+        return res.status(409).json({
+          success: false,
+          error: "EMAIL_TAKEN",
+        });
+      }
+
+      params.push(normalizedEmail);
       updates.push(`email = $${params.length}`);
     }
 
@@ -699,7 +729,7 @@ export const changePassword = async (req, res) => {
 
 export const requestResetPassword = async (req, res) => {
   try {
-    const { email } = req.body;
+    const email = normalizeEmail(req.body.email);
 
     if (!email) {
       return res.status(400).json({
@@ -709,8 +739,8 @@ export const requestResetPassword = async (req, res) => {
     }
 
     const { rows } = await pool.query(
-      "SELECT id, name, email FROM users WHERE email = $1",
-      [email.trim().toLowerCase()],
+      "SELECT id, name, email FROM users WHERE LOWER(email) = $1",
+      [email],
     );
 
     if (rows.length === 0) {

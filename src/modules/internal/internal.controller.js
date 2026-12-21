@@ -132,88 +132,91 @@ export const createKycForm = async (req, res) => {
     tradeLicense,
   } = req.body;
 
-  if (
-    !customerRef?.trim() ||
-    !formId?.trim() ||
-    !name?.trim() ||
-    !email?.trim() ||
-    !phone?.trim() ||
-    !address?.trim() ||
-    !emiratesId?.trim() ||
-    !passportNumber?.trim() ||
-    !tradeLicense?.trim() ||
-    !company?.trim()
-  ) {
-    logger.warn("KYC form validation failed", {
-      reason: "Missing required field",
-    });
-    return res.status(400).json({ message: "All fields are required." });
+  const reject = (message) => {
+    logger.warn("KYC form validation failed", { reason: message });
+    return res.status(400).json({ message });
+  };
+
+  const requiredFields = [
+    customerRef,
+    formId,
+    company,
+    name,
+    email,
+    phone,
+    address,
+  ];
+
+  if (!requiredFields.every((value) => value?.trim())) {
+    return reject("Please fill in all the required fields.");
   }
 
-  const newFormId = `KYC-${formId}`;
+  const emiratesIdValue = emiratesId?.trim() || null;
+  const passportValue = passportNumber?.trim() || null;
+  const tradeLicenseValue = tradeLicense?.trim() || null;
+
+  if (!emiratesIdValue && !passportValue && !tradeLicenseValue) {
+    return reject("Enter an Emirates ID, passport or trade license number.");
+  }
+
+  const passportFile = req.files?.passport?.[0];
+  const emiratesFile = req.files?.emiratesId?.[0];
+  const signatureFile = req.files?.signature?.[0];
+
+  if (!passportFile && !emiratesFile) {
+    return reject("Upload a passport or Emirates ID copy.");
+  }
+
+  if (!signatureFile) {
+    return reject("Signature is required.");
+  }
+
+  const documents = [
+    { file: passportFile, type: "passport" },
+    { file: emiratesFile, type: "emirates_id" },
+  ].filter((item) => item.file);
 
   try {
-    const { rows } = await pool.query(
-      `INSERT INTO kyc_form
-         (form_id, customer_ref, company, name, email, phone, address, emirates_id, passport_number, trade_license, created_at)
-       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,NOW())
-       RETURNING id, form_id AS "formId", customer_ref AS "customerRef", company, name, email, phone, address,
-         emirates_id AS "emiratesId", passport_number AS "passportNumber",
-         trade_license AS "tradeLicense", status, created_at AS "createdAt"`,
-      [
-        newFormId,
-        customerRef.trim(),
-        company.trim(),
-        name.trim(),
-        email.trim(),
-        phone.trim(),
-        address.trim(),
-        emiratesId.trim(),
-        passportNumber.trim(),
-        tradeLicense.trim(),
-      ],
-    );
-
-    const newForm = rows[0];
-    logger.info("KYC form created", { formId: newForm.id });
-
-    const passportFile = req.files?.passport?.[0];
-    const emiratesFile = req.files?.emiratesId?.[0];
-    const signatureFile = req.files?.signature?.[0];
-
-    if (!passportFile || !emiratesFile || !signatureFile) {
-      logger.warn("KYC form submitted with missing file(s)", {
-        formId: newForm.id,
-        hasPassport: !!passportFile,
-        hasEmiratesId: !!emiratesFile,
-        hasSignature: !!signatureFile,
-      });
-      return res.status(400).json({
-        message: "Passport, Emirates ID, and signature are all required.",
-      });
-    }
-
-    await pool.query(`UPDATE kyc_form SET signature_url = $1 WHERE id = $2`, [
-      signatureFile.path,
-      newForm.id,
-    ]);
-    newForm.signatureUrl = signatureFile.path;
-
-    const attachments = [];
-    for (const item of [
-      { file: passportFile, type: "passport" },
-      { file: emiratesFile, type: "emirates_id" },
-    ]) {
-      const result = await pool.query(
-        `INSERT INTO kyc_form_attachments (form_id, url, doc_type, created_at) VALUES ($1,$2,$3,NOW()) RETURNING url`,
-        [newForm.id, item.file.path, item.type],
+    const newForm = await withTransaction(async (client) => {
+      const { rows } = await client.query(
+        `INSERT INTO kyc_form
+           (form_id, customer_ref, company, name, email, phone, address, emirates_id, passport_number, trade_license, signature_url, created_at)
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,NOW())
+         RETURNING id, form_id AS "formId", customer_ref AS "customerRef", company, name, email, phone, address,
+           emirates_id AS "emiratesId", passport_number AS "passportNumber",
+           trade_license AS "tradeLicense", signature_url AS "signatureUrl", status, created_at AS "createdAt"`,
+        [
+          `KYC-${formId.trim()}`,
+          customerRef.trim(),
+          company.trim(),
+          name.trim(),
+          email.trim(),
+          phone.trim(),
+          address.trim(),
+          emiratesIdValue,
+          passportValue,
+          tradeLicenseValue,
+          signatureFile.path,
+        ],
       );
-      attachments.push(result.rows[0].url);
-    }
 
-    logger.info("KYC form attachments uploaded", {
+      const form = rows[0];
+      const attachments = [];
+
+      for (const item of documents) {
+        const result = await client.query(
+          `INSERT INTO kyc_form_attachments (form_id, url, doc_type, created_at) VALUES ($1,$2,$3,NOW()) RETURNING url`,
+          [form.id, item.file.path, item.type],
+        );
+        attachments.push(result.rows[0].url);
+      }
+
+      return { ...form, attachments };
+    });
+
+    logger.info("KYC form created", {
       formId: newForm.id,
-      count: attachments.length,
+      attachments: newForm.attachments.length,
     });
 
     try {
@@ -244,7 +247,7 @@ export const createKycForm = async (req, res) => {
 
     return res.status(201).json({
       message: "KYC form submitted successfully.",
-      form: { ...newForm, attachments },
+      form: newForm,
     });
   } catch (err) {
     logger.error("Failed to create KYC form", { error: err.message });

@@ -9,7 +9,7 @@ import {
 } from "./storageReminderEmail.js";
 
 export const DEFAULT_STORAGE_RATE_AED = 50;
-export const SEND_AFTER_DAYS = 3;
+export const SEND_AFTER_DAYS = 0;
 
 const RATE_KEY = /^storage[\s_-]*rate$/i;
 const FREE_DAYS_KEY = /^(storage[\s_-]*)?free[\s_-]*(storage[\s_-]*)?days$/i;
@@ -150,6 +150,24 @@ const RFD_SQL = `
    WHERE oi.id = ANY($1::int[]) AND t.status = 'Ready for Delivery'
    GROUP BY oi.id, t.container_id`;
 
+const LATEST_STATUS_SQL = `
+  SELECT DISTINCT ON (oi.id, t.container_id)
+         oi.id AS item_id, t.container_id, t.status
+    FROM order_items oi
+    JOIN order_tracking t
+      ON t.order_id = oi.order_id AND t.item_ref = oi.item_ref
+   WHERE oi.id = ANY($1::int[])
+   ORDER BY oi.id, t.container_id, t.created_time DESC, t.id DESC`;
+
+const isClosed = (status) => {
+  const text = String(status ?? "");
+  if (/\b(rejected|cancelled|canceled)\b/i.test(text)) return true;
+  return (
+    /\bdelivered\b/i.test(text) &&
+    !/partial|not\s+delivered|undelivered/i.test(text)
+  );
+};
+
 const CONSIGNMENT_SQL = `
   SELECT a.detail_id, a.cid,
          COALESCE(cons.consignment_number, lc.consignment_number) AS consignment_number
@@ -186,18 +204,23 @@ export const evaluateItem = ({
   rfdTimes,
   consignments,
   today,
+  delivered = new Set(),
   defaultFreeDays = FREE_STORAGE_DAYS,
   defaultRate = DEFAULT_STORAGE_RATE_AED,
   minDays = SEND_AFTER_DAYS,
 }) => {
+  if (isClosed(item.item_status)) return null;
   const todayNo = dayNumber(today);
   const freeDays = numberOr(item.order_storage_free_days, defaultFreeDays);
   const rate = numberOr(item.order_storage_rate, defaultRate);
   const slots = containers.length
     ? containers
-        .filter((c) => isRfd(c.status) && c.remaining > 0)
+        .filter(
+          (c) =>
+            isRfd(c.status) && c.remaining > 0 && !delivered.has(String(c.cid)),
+        )
         .map((c) => ({ cid: c.cid, qty: c.remaining }))
-    : isRfd(item.item_status)
+    : isRfd(item.item_status) && !delivered.has("null")
       ? [{ cid: null, qty: item.remaining_qty }]
       : [];
 
@@ -277,6 +300,7 @@ export const evaluateItem = ({
     showCharges: billableDays > 0 && rate > 0,
     showFreeNotice: billableDays === 0,
     freeEndDay: addDays(oldest.day, freeDays),
+    freeDaysLeft: Math.max(0, freeDays - oldest.days),
     consignmentCount: numbers.size ? String(numbers.size) : "-",
   };
 };
@@ -294,11 +318,20 @@ export const loadStorageReminderCandidates = async ({
   const ids = items.map((i) => Number(i.item_id));
   const today = ymd(now);
 
-  const [containersByItem, rfdRes, consRes] = await Promise.all([
+  const [containersByItem, rfdRes, consRes, latestRes] = await Promise.all([
     loadItemContainers(pool, ids),
     pool.query(RFD_SQL, [ids]),
     pool.query(CONSIGNMENT_SQL, [ids]),
+    pool.query(LATEST_STATUS_SQL, [ids]),
   ]);
+
+  const deliveredByItem = new Map();
+  for (const r of latestRes.rows) {
+    if (!isClosed(r.status)) continue;
+    const id = Number(r.item_id);
+    if (!deliveredByItem.has(id)) deliveredByItem.set(id, new Set());
+    deliveredByItem.get(id).add(String(r.container_id));
+  }
 
   const rfdByItem = new Map();
   for (const r of rfdRes.rows) {
@@ -328,6 +361,7 @@ export const loadStorageReminderCandidates = async ({
       containers: containersByItem.get(id) || [],
       rfdTimes: rfdByItem.get(id) || new Map(),
       consignments: consByItem.get(id) || new Map(),
+      delivered: deliveredByItem.get(id) || new Set(),
       today,
       defaultFreeDays: defaults.freeDays,
       defaultRate: defaults.rate,
@@ -369,6 +403,10 @@ export const buildStorageReminderValues = (c, recipient, today) => ({
   Elapsed_Days: String(c.elapsedDays),
   Free_Days: String(c.freeDays),
   Free_End_Date: formatDay(c.freeEndDay),
+  Free_Days_Left_Text:
+    c.freeDaysLeft > 0
+      ? `${c.freeDaysLeft} free day${c.freeDaysLeft === 1 ? "" : "s"} remaining.`
+      : "Today is your last free storage day.",
   Billable_Days: String(c.billableDays),
   Daily_Storage_AED: money(c.dailyCharge),
   Accrued_Storage_AED: money(c.accrued),
