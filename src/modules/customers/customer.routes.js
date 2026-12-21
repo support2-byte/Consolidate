@@ -29,6 +29,12 @@ import {
   getCustomerPartyOverview,
   getPartyFinanceMap,
 } from "./customer-parties.controller.js";
+import {
+  addCustomerComment,
+  getCustomerComments,
+  getCustomerEmails,
+  getCustomerKyc,
+} from "./customer-extras.controller.js";
 const router = express.Router();
 
 /**
@@ -454,6 +460,30 @@ router.get(
   requireAuth,
   requireRole("super admin", "admin", "accounts"),
   getCustomerPartyInvoices,
+);
+router.get(
+  "/:zoho_id/kyc",
+  requireAuth,
+  requireRole("super admin", "admin"),
+  getCustomerKyc,
+);
+router.get(
+  "/:zoho_id/comments",
+  requireAuth,
+  requireRole("super admin", "admin"),
+  getCustomerComments,
+);
+router.post(
+  "/:zoho_id/comments",
+  requireAuth,
+  requireRole("super admin", "admin"),
+  addCustomerComment,
+);
+router.get(
+  "/:zoho_id/emails",
+  requireAuth,
+  requireRole("super admin", "admin"),
+  getCustomerEmails,
 );
 
 export default router;
