@@ -9,6 +9,17 @@ import {
   generateUniqueInvoiceId,
 } from "../zoho-invoices/zoho-invoice.service.js";
 
+const findKycLink = async (db, customerId, token, company) => {
+  const { rows } = await db.query(
+    `SELECT 1
+       FROM kyc_email_queue
+      WHERE customer_id = $1 AND form_token = $2 AND company = $3
+      LIMIT 1`,
+    [customerId, token, company],
+  );
+  return rows.length > 0;
+};
+
 export const verifyRecaptcha = async (req, res) => {
   const { token } = req.body;
 
@@ -76,6 +87,17 @@ export const getCustomerByZohoId = async (req, res) => {
   }
 
   try {
+    const validLink = await findKycLink(
+      pool,
+      zohoId.trim(),
+      formId.trim(),
+      company.trim(),
+    );
+    if (!validLink) {
+      logger.warn("KYC link rejected", { zohoId, company });
+      return res.status(403).json({ message: "Invalid link." });
+    }
+
     const { rows } = await pool.query(
       `SELECT zoho_id AS "zohoId",
               contact_name  AS "contactName",
@@ -101,8 +123,7 @@ export const getCustomerByZohoId = async (req, res) => {
       [zohoId.trim(), `KYC-${formId.trim()}`],
     );
     const latestStatus = latestFormRows[0]?.status || null;
-    const alreadySubmitted =
-      latestStatus === "pending" || latestStatus === "approved";
+    const alreadySubmitted = latestStatus !== null;
 
     return res.status(200).json({
       customer: rows[0],
@@ -177,7 +198,28 @@ export const createKycForm = async (req, res) => {
   ].filter((item) => item.file);
 
   try {
-    const newForm = await withTransaction(async (client) => {
+    const outcome = await withTransaction(async (client) => {
+      const validLink = await findKycLink(
+        client,
+        customerRef.trim(),
+        formId.trim(),
+        company.trim(),
+      );
+      if (!validLink) {
+        return { status: 403, message: "Invalid link." };
+      }
+
+      const { rows: existing } = await client.query(
+        `SELECT 1 FROM kyc_form WHERE customer_ref = $1 AND form_id = $2 LIMIT 1`,
+        [customerRef.trim(), `KYC-${formId.trim()}`],
+      );
+      if (existing.length) {
+        return {
+          status: 409,
+          message: "This form has already been submitted.",
+        };
+      }
+
       const { rows } = await client.query(
         `INSERT INTO kyc_form
            (form_id, customer_ref, company, name, email, phone, address, emirates_id, passport_number, trade_license, signature_url, created_at)
@@ -211,8 +253,14 @@ export const createKycForm = async (req, res) => {
         attachments.push(result.rows[0].url);
       }
 
-      return { ...form, attachments };
+      return { form: { ...form, attachments } };
     });
+
+    if (outcome.status) {
+      return res.status(outcome.status).json({ message: outcome.message });
+    }
+
+    const newForm = outcome.form;
 
     logger.info("KYC form created", {
       formId: newForm.id,
