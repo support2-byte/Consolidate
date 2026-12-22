@@ -91,7 +91,7 @@ const ITEMS_SQL = `
          o.tracking_id AS order_tracking_id, o.booking_ref, o.rgl_booking_number,
          o.storage_rate AS order_storage_rate,
          o.storage_free_days AS order_storage_free_days,
-         COALESCE(pl.name, o.place_of_delivery::text) AS warehouse,
+         NULLIF(btrim(pl.port), '') AS warehouse,
          r.id AS receiver_id, r.receiver_ref, r.email_opt_in,
          COALESCE(kyc.name, cust.contact_name, r.receiver_name) AS recipient_name,
          COALESCE(kyc.email, cust.email, r.receiver_email) AS recipient_email,
@@ -101,7 +101,7 @@ const ITEMS_SQL = `
     JOIN orders o ON o.id = oi.order_id
     JOIN receivers r ON r.id = oi.receiver_id
     LEFT JOIN LATERAL (
-      SELECT p.name FROM places p
+      SELECT p.port FROM places p
        WHERE p.id::text = btrim(o.place_of_delivery::text)
           OR lower(btrim(p.name)) = lower(btrim(o.place_of_delivery::text))
        LIMIT 1
@@ -447,24 +447,26 @@ export const queueStorageReminders = async ({
   const settings = await getStorageSettings();
   const candidates = await loadStorageReminderCandidates({ now, settings });
 
-  await pool.query(
-    `UPDATE storage_reminder_email_queue
-        SET status = 'skipped', last_error = 'Superseded by a newer reminder'
-      WHERE status = 'pending' AND reminder_date < $1::date`,
-    [today],
-  );
-
-  const { rowCount: skippedCollected } = await pool.query(
-    `UPDATE storage_reminder_email_queue
-        SET status = 'skipped',
-            last_error = 'Collected or no longer eligible for storage reminders'
-      WHERE status = 'pending'
+  const { rowCount: removedCollected } = await pool.query(
+    `DELETE FROM storage_reminder_email_queue
+      WHERE sent_at IS NULL
+        AND status IN ('pending', 'skipped', 'failed')
         AND NOT (order_item_id = ANY($1::int[]))`,
     [candidates.map((c) => c.itemId)],
   );
 
+  await pool.query(
+    `DELETE FROM storage_reminder_email_queue
+      WHERE sent_at IS NULL
+        AND (
+          status = 'skipped'
+          OR (status = 'pending' AND reminder_date < $1::date)
+        )`,
+    [today],
+  );
+
   const summary = {
-    skippedCollected,
+    removedCollected,
     date: today,
     rate: settings.rate,
     freeDays: settings.freeDays,

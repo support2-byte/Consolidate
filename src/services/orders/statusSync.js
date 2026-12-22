@@ -339,12 +339,7 @@ export async function isStatusEmailEnabledForOrder(
 
 export async function queueStatusEmails(
   db,
-  {
-    itemIds,
-    emailType = "order_status_update",
-    orderStatus = null,
-    globalEnabled = false,
-  },
+  { itemIds, emailType = "order_status_update" },
 ) {
   const ids = [...new Set((itemIds || []).filter(Boolean))];
   if (!ids.length) return 0;
@@ -354,12 +349,19 @@ export async function queueStatusEmails(
        SELECT oi.id, oi.order_id, oi.sender_id, oi.receiver_id
          FROM order_items oi
         WHERE oi.id = ANY($1::int[])
-          AND ($3::text IS NULL OR COALESCE(
+          AND ($2::varchar <> 'order_status_update' OR COALESCE(
                 (SELECT c.send_email
                    FROM order_status_email_config c
                   WHERE c.order_id = oi.order_id
-                    AND LOWER(c.order_status) = LOWER($3::text)),
-                $4::boolean))
+                    AND LOWER(c.order_status) = LOWER(oi.status::text)
+                  LIMIT 1),
+                (SELECT st.send_email
+                   FROM statuses st
+                  WHERE st.status = true
+                    AND LOWER(st.order_status) = LOWER(oi.status::text)
+                  ORDER BY st.sorting_number ASC
+                  LIMIT 1),
+                false))
      ),
      rc AS (
        SELECT order_id, COUNT(*)::int AS n FROM receivers
@@ -372,7 +374,10 @@ export async function queueStatusEmails(
             $2::varchar, 'pending', o.tracking_id
        FROM items i
        JOIN orders o  ON o.id = i.order_id
-       JOIN senders s ON s.id = i.sender_id
+       JOIN senders s ON s.id = COALESCE(
+         i.sender_id,
+         (SELECT MIN(id) FROM senders WHERE order_id = i.order_id)
+       )
       WHERE COALESCE(s.sender_email,'') <> '' AND s.email_opt_in IS NOT FALSE
      UNION ALL
      SELECT DISTINCT i.order_id, r.id, 'receiver', r.receiver_email, r.receiver_name,
@@ -383,7 +388,7 @@ export async function queueStatusEmails(
        JOIN receivers r ON r.id = i.receiver_id
        JOIN rc          ON rc.order_id = i.order_id
       WHERE COALESCE(r.receiver_email,'') <> '' AND r.email_opt_in IS NOT FALSE`,
-    [ids, emailType, orderStatus, globalEnabled === true],
+    [ids, emailType],
   );
   return r.rowCount;
 }
@@ -556,9 +561,7 @@ export async function applyItemStatus(
   const touched = rows.map((r) => r.id);
 
   await queueStatusEmails(client, {
-    itemIds: touched,
-    orderStatus,
-    globalEnabled: statusRow.send_email === true,
+    itemIds: changed.rows.map((r) => r.id),
   });
 
   await syncParents(client, rows, receiverEta);
