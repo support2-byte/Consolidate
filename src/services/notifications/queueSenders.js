@@ -55,7 +55,7 @@ const sendKycById = async (id) => {
   const formUrl = `${FORM_BASE_URL}/${path}/${k.customer_id}/${k.form_token}`;
 
   return sendKycFormEmail({
-    email: k.customer_email,
+    recipientEmail: k.customer_email,
     recipientName: k.customer_name || "Valued Customer",
     company: k.company,
     formUrl,
@@ -93,8 +93,22 @@ const CONFIRMATION_QUERY = `
       'type', bci.type,
       'qty', bci.qty,
       'weight', bci.weight,
-      'placeOfLoading', bci.place_of_loading,
-      'placeOfDestination', bci.place_of_destination
+      'placeOfLoading', (
+        SELECT p.port FROM places p
+         WHERE p.id::text = bci.place_of_loading::text
+            OR LOWER(p.name) = LOWER(TRIM(bci.place_of_loading::text))
+            OR LOWER(p.port) = LOWER(TRIM(bci.place_of_loading::text))
+         ORDER BY (p.id::text = bci.place_of_loading::text) DESC NULLS LAST
+         LIMIT 1
+      ),
+      'placeOfDestination', (
+        SELECT p.port FROM places p
+         WHERE p.id::text = bci.place_of_destination::text
+            OR LOWER(p.name) = LOWER(TRIM(bci.place_of_destination::text))
+            OR LOWER(p.port) = LOWER(TRIM(bci.place_of_destination::text))
+         ORDER BY (p.id::text = bci.place_of_destination::text) DESC NULLS LAST
+         LIMIT 1
+      )
     ) ORDER BY bci.id) AS items
     FROM booking_confirmation_items bci
     WHERE bci.booking_form_id = bc.id

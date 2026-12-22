@@ -237,6 +237,31 @@ function mergeRecipients(primaryEmails, subscriberEmails) {
   return [...seen.values()];
 }
 
+async function resolveTrackingEta(orderId, itemRef, receiverId) {
+  const { rows } = await pool.query(
+    `WITH latest AS (
+       SELECT DISTINCT ON (ot.item_ref)
+              ot.id, ot.status, ot.eta, ot.created_time
+         FROM order_tracking ot
+         JOIN order_items oi
+              ON oi.order_id = ot.order_id AND oi.item_ref = ot.item_ref
+        WHERE ot.order_id = $1
+          AND ($2::varchar IS NULL OR ot.item_ref = $2::varchar)
+          AND ($3::int IS NULL OR oi.receiver_id = $3::int)
+          AND ot.eta IS NOT NULL
+        ORDER BY ot.item_ref, ot.created_time DESC, ot.id DESC
+     )
+     SELECT l.eta
+       FROM latest l
+       LEFT JOIN statuses st
+              ON st.status = true AND LOWER(st.order_status) = LOWER(l.status::text)
+      ORDER BY st.sorting_number DESC NULLS LAST, l.created_time DESC, l.id DESC
+      LIMIT 1`,
+    [orderId, itemRef || null, receiverId || null],
+  );
+  return rows[0]?.eta || null;
+}
+
 async function resolveTarget(trackingId) {
   const tid = String(trackingId || "")
     .trim()
@@ -245,42 +270,35 @@ async function resolveTarget(trackingId) {
 
   const { rows } = await pool.query(
     `SELECT o.id AS order_id, o.tracking_id AS order_tracking_id, o.rgl_booking_number, o.status AS order_status,
-            oi.id AS item_id, oi.status AS item_status,
-            pol.name AS pol_name, pod.name AS pod_name,
-            o.eta AS order_eta,
-            (
-              SELECT ot.eta FROM order_tracking ot
-               WHERE ot.order_id = o.id AND oi.id IS NOT NULL
-                 AND ot.item_ref = oi.item_ref
-                 AND ot.eta IS NOT NULL
-               ORDER BY ot.created_time DESC, ot.id DESC LIMIT 1
-            ) AS item_eta
+            oi.id AS item_id, oi.item_ref, oi.status AS item_status,
+            rc.id AS receiver_id, rc.status AS receiver_status,
+            pol.port AS pol_port, pod.port AS pod_port
        FROM orders o
        LEFT JOIN order_items oi
               ON oi.order_id = o.id AND UPPER(oi.tracking_id) = $1
+       LEFT JOIN receivers rc
+              ON rc.order_id = o.id AND UPPER(rc.tracking_id) = $1
        LEFT JOIN places pol ON pol.id = o.place_of_loading
        LEFT JOIN places pod ON pod.id = o.place_of_delivery
-      WHERE UPPER(o.tracking_id) = $1 OR oi.id IS NOT NULL
+      WHERE UPPER(o.tracking_id) = $1 OR oi.id IS NOT NULL OR rc.id IS NOT NULL
       LIMIT 1`,
     [tid],
   );
   const row = rows[0] || null;
   if (row) {
-    row.eta = row.item_eta || row.order_eta || null;
-    row.eta_source = row.item_eta
-      ? "order_tracking"
-      : row.order_eta
-        ? "orders"
-        : "none";
+    row.eta = await resolveTrackingEta(
+      row.order_id,
+      row.item_ref,
+      row.receiver_id,
+    );
   }
   logger.info("Resolved email target", {
     trackingId: tid,
     found: !!row,
     orderId: row?.order_id,
     itemId: row?.item_id,
-    itemEta: row?.item_eta ?? null,
-    orderEta: row?.order_eta ?? null,
-    etaSource: row?.eta_source,
+    receiverId: row?.receiver_id,
+    eta: row?.eta ?? null,
   });
   return row;
 }
@@ -303,7 +321,11 @@ async function sendTrackingEmail({
   const t = await resolveTarget(trackingId);
   if (!t) return { success: false, error: "No order found for tracking ID" };
 
-  const status = t.item_id ? t.item_status : t.order_status;
+  const status = t.item_id
+    ? t.item_status
+    : t.receiver_id
+      ? t.receiver_status
+      : t.order_status;
 
   if (!isNewOrder && !(await isStatusEmailEnabled(status))) {
     return {
@@ -328,8 +350,7 @@ async function sendTrackingEmail({
       isNewOrder,
       status,
       callerEta: eta ?? null,
-      itemEta: t.item_eta ?? null,
-      orderEta: t.order_eta ?? null,
+      trackingEta: t.eta ?? null,
     });
   }
 
@@ -343,7 +364,7 @@ async function sendTrackingEmail({
       : "We have an update on your shipment.",
     refId: trackingId,
     orderId: t.rgl_booking_number || "—",
-    route: `${t.pol_name || "—"} → ${t.pod_name || "—"}`,
+    route: `${t.pol_port || "—"} → ${t.pod_port || "—"}`,
     etaFormatted,
     trackLink: buildTrackLink(trackingId),
   });
@@ -364,8 +385,7 @@ export async function notifySingleStatusUpdate(data) {
 }
 
 export async function subscribeToShipment(shipmentData) {
-  const { email, referenceId, place_of_loading, place_of_delivery } =
-    shipmentData;
+  const { email, referenceId } = shipmentData;
 
   if (!email || typeof email !== "string" || !email.trim().includes("@")) {
     return { success: false, error: "Invalid email address" };
@@ -402,8 +422,8 @@ export async function subscribeToShipment(shipmentData) {
     html: buildSubscriptionConfirmationHtml({
       refId: referenceId,
       orderId: t.rgl_booking_number || "—",
-      place_of_loading: place_of_loading || t.pol_name || "—",
-      place_of_delivery: place_of_delivery || t.pod_name || "—",
+      place_of_loading: t.pol_port || "—",
+      place_of_delivery: t.pod_port || "—",
       eta: t.eta ? formatDate(t.eta) : "",
       trackLink: buildTrackLink(referenceId),
     }),

@@ -1,7 +1,6 @@
 import {
   applyItemStatus,
   getStatusRow,
-  isStatusEmailEnabledForOrder,
   queueStatusEmails,
 } from "../../../services/orders/statusSync.js";
 import { calculateETA } from "../../../services/orders/calculateEta.js";
@@ -505,7 +504,6 @@ export async function notifySpecificItemsStatus(req, res) {
   const { orderId } = req.params;
   const {
     itemRefs,
-    status,
     notifyClient = true,
     notifyParties = true,
   } = req.body || {};
@@ -517,33 +515,7 @@ export async function notifySpecificItemsStatus(req, res) {
   }
 
   try {
-    const trimmedStatus = (status || "").trim();
-    if (!trimmedStatus) {
-      return res
-        .status(400)
-        .json({ error: "Status is required for notifications" });
-    }
-
-    const statusResult = await pool.query(
-      `SELECT order_status, send_email FROM statuses WHERE status = true AND order_status ILIKE $1 LIMIT 1`,
-      [trimmedStatus],
-    );
-
-    if (statusResult.rowCount === 0) {
-      return res
-        .status(400)
-        .json({ error: `Invalid status: "${trimmedStatus}"` });
-    }
-
-    const globalSendEmail = statusResult.rows[0].send_email === true;
-    const canonicalStatus = statusResult.rows[0].order_status;
-    const statusSendEmail = await isStatusEmailEnabledForOrder(pool, {
-      orderId: Number(orderId),
-      orderStatus: canonicalStatus,
-      globalEnabled: globalSendEmail,
-    });
-
-    if (!statusSendEmail || (!notifyClient && !notifyParties)) {
+    if (!notifyClient && !notifyParties) {
       return res.status(200).json({
         message: "Conditions not met to send emails for this status.",
         queuedCount: 0,
@@ -562,15 +534,13 @@ export async function notifySpecificItemsStatus(req, res) {
 
     const queued = await queueStatusEmails(pool, {
       itemIds: itemsRes.rows.map((r) => r.id),
-      orderStatus: canonicalStatus,
-      globalEnabled: globalSendEmail,
     });
 
     return res.status(200).json({
       success: true,
       message: queued
         ? `Successfully queued ${queued} notification email(s).`
-        : "No valid email addresses found to notify.",
+        : "No emails queued. The item status has email turned off, or no recipient can be emailed.",
       queuedCount: queued,
     });
   } catch (err) {
