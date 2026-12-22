@@ -93,6 +93,49 @@ const parseStorageFreeDays = (value) => {
   return Number.isFinite(n) && n >= 0 ? n : null;
 };
 
+const resolveStatusEmailConfig = (rawConfig, statusRows) => {
+  const names = new Map();
+  const defaults = new Map();
+  for (const row of statusRows) {
+    const key = row.order_status.trim().toLowerCase();
+    if (names.has(key)) continue;
+    names.set(key, row.order_status);
+    defaults.set(row.order_status, row.send_email === true);
+  }
+
+  let entries = [];
+  try {
+    const parsed = JSON.parse(rawConfig || "[]");
+    if (Array.isArray(parsed)) entries = parsed;
+  } catch {}
+
+  const effective = new Map(defaults);
+  for (const entry of entries) {
+    const name = names.get(
+      String(entry?.order_status ?? "")
+        .trim()
+        .toLowerCase(),
+    );
+    if (!name) continue;
+    effective.set(
+      name,
+      entry.send_email === true || entry.send_email === "true",
+    );
+  }
+
+  const isOverridden = [...effective].some(
+    ([name, enabled]) => enabled !== defaults.get(name),
+  );
+
+  return { effective, overrides: isOverridden ? effective : new Map() };
+};
+
+const isOptedIn = (...values) =>
+  !values.some((value) => value === false || value === "false");
+
+const isAnyStatusEnabled = (statuses, emailMap) =>
+  statuses.some((status) => emailMap.get(status) === true);
+
 export async function createOrder(req, res) {
   let client;
   try {
@@ -285,40 +328,12 @@ export async function createOrder(req, res) {
     }
 
     const statusEmailRes = await client.query(
-      `SELECT order_status, send_email, status FROM statuses`,
+      `SELECT order_status, send_email FROM statuses
+        WHERE status = true AND order_status IS NOT NULL
+        ORDER BY sorting_number ASC`,
     );
-    const sendEmailMap = {};
-    statusEmailRes.rows.forEach((r) => {
-      sendEmailMap[r.order_status] = r.send_email === true;
-    });
-
-    let rawStatusEmailConfig = [];
-    try {
-      const parsed = JSON.parse(b.status_email_config || "[]");
-      if (Array.isArray(parsed)) rawStatusEmailConfig = parsed;
-    } catch {}
-
-    const knownStatusNames = new Map(
-      statusEmailRes.rows
-        .filter((r) => r.order_status && r.status !== false)
-        .map((r) => [r.order_status.toLowerCase(), r.order_status]),
-    );
-    const orderStatusEmailConfig = new Map();
-    for (const entry of rawStatusEmailConfig) {
-      const canonical = knownStatusNames.get(
-        String(entry?.order_status ?? "")
-          .trim()
-          .toLowerCase(),
-      );
-      if (!canonical) continue;
-      orderStatusEmailConfig.set(
-        canonical,
-        entry.send_email === true || entry.send_email === "true",
-      );
-    }
-    orderStatusEmailConfig.forEach((enabled, name) => {
-      sendEmailMap[name] = enabled;
-    });
+    const { effective: sendEmailMap, overrides: orderStatusEmailConfig } =
+      resolveStatusEmailConfig(b.status_email_config, statusEmailRes.rows);
 
     const orderTrackingId = await generateTrackingId(client, usedTrackingIds);
 
@@ -398,22 +413,22 @@ export async function createOrder(req, res) {
     const trackingData = [];
     const trackingRows = [];
 
-    const ownerStatus = b.status || "Created";
-    const ownerRequestedEmail =
-      b.send_email_notification === true ||
-      b.send_email_notification === "true";
+    const ownerRequestedEmail = isOptedIn(b.send_email_notification);
 
     await client.query(`UPDATE senders SET email_opt_in = $1 WHERE id = $2`, [
       ownerRequestedEmail,
       senderId,
     ]);
 
+    const itemStatuses = Object.values(itemsByParty)
+      .flat()
+      .map((it) => it.status || "Created");
     const ownerWantsEmail =
-      ownerRequestedEmail && sendEmailMap[ownerStatus] === true;
+      ownerRequestedEmail && isAnyStatusEnabled(itemStatuses, sendEmailMap);
 
     if (ownerRequestedEmail && !ownerWantsEmail) {
       console.warn(
-        `[createOrder] Owner (sender ${senderId}) requested email but status "${ownerStatus}" has send_email=false; skipping`,
+        `[createOrder] Owner (sender ${senderId}) requested email but no item status has send_email enabled; skipping`,
       );
     }
 
@@ -499,12 +514,10 @@ export async function createOrder(req, res) {
       const receiverRef =
         p[`${partyPrefix}_ref`] || p.receiver_ref || p.sender_ref || "";
 
-      const partyStatus = p.status || b.status || "Created";
-      const partyRequestedEmail =
-        p.send_email_notification === true ||
-        p.send_email_notification === "true" ||
-        p.sendEmailNotification === true ||
-        p.sendEmailNotification === "true";
+      const partyRequestedEmail = isOptedIn(
+        p.send_email_notification,
+        p.sendEmailNotification,
+      );
 
       await client.query(
         `UPDATE receivers SET email_opt_in = $1 WHERE id = $2`,
@@ -512,11 +525,15 @@ export async function createOrder(req, res) {
       );
 
       const wantsEmail =
-        partyRequestedEmail && sendEmailMap[partyStatus] === true;
+        partyRequestedEmail &&
+        isAnyStatusEnabled(
+          items.map((it) => it.status || "Created"),
+          sendEmailMap,
+        );
 
       if (partyRequestedEmail && !wantsEmail) {
         console.warn(
-          `[createOrder] Receiver ${receiverId} requested email but status "${partyStatus}" has send_email=false; skipping`,
+          `[createOrder] Receiver ${receiverId} requested email but no item status has send_email enabled; skipping`,
         );
       }
 
@@ -544,7 +561,6 @@ export async function createOrder(req, res) {
         email: partyEmail,
         name: partyName,
         wants: wantsEmail,
-        status: partyStatus,
         trackingId: receiverTrackingId,
         itemRefs: items
           .map((it) => it.item_ref || it.itemRef || "")
