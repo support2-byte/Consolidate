@@ -288,12 +288,18 @@ export async function updateConsignmentEta(req, res) {
       result = await applyConsignmentEta(client, {
         consignmentId: numericId,
         eta,
+        ...req.etaOptions,
       });
     });
 
+    const updated = [
+      result.updatedContainers && `${result.affectedContainers} container(s)`,
+      result.updatedItems && `${result.affectedItems} item(s)`,
+    ].filter(Boolean);
+
     return res.json({
       success: true,
-      message: `ETA updated for ${result.affectedContainers} container(s) and ${result.affectedItems} item(s)${result.skippedItems ? `. ${result.skippedItems} item(s) skipped (Shipment Delivered or Ready for Delivery)` : ""}`,
+      message: `${updated.length ? `ETA updated for the consignment, ${updated.join(" and ")}` : "Consignment ETA updated"}${result.skippedItems ? `. ${result.skippedItems} item(s) skipped (Shipment Delivered or Ready for Delivery)` : ""}`,
       data: result,
     });
   } catch (err) {
