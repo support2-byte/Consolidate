@@ -1,10 +1,27 @@
 import pool from "../../../db/pool.js";
+import { resolvedConsignmentSql } from "../../../services/orders/assignedRows.js";
 import {
   canEditConsignmentRow,
   getConsignmentStatusRanks,
   normalizeDate,
   withViewUrl,
 } from "./consignment.shared.js";
+
+const assignedPairsSql = (consignmentId) => `
+  SELECT c.detail_id, c.cid
+    FROM (
+      SELECT DISTINCT ON (h.detail_id, h.cid)
+             h.detail_id, h.cid, h.action_type,
+             ${resolvedConsignmentSql("h")} AS consignment_id
+        FROM container_assignment_history h
+       WHERE h.detail_id IN (
+         SELECT detail_id FROM container_assignment_history
+          WHERE consignment_id = ${consignmentId}
+       )
+       ORDER BY h.detail_id, h.cid, h.id DESC
+    ) c
+   WHERE c.action_type = 'ASSIGN' AND c.consignment_id = ${consignmentId}
+`;
 
 export function getStatusColor(status) {
   if (!status) return "#E0E0E0";
@@ -90,14 +107,8 @@ export async function getConsignmentById(req, res) {
       const activeOrdersRes = await client.query(
         `
         SELECT DISTINCT oi.order_id
-        FROM (
-          SELECT DISTINCT ON (h.detail_id, h.cid) h.detail_id, h.action_type
-          FROM container_assignment_history h
-          WHERE h.consignment_id = $1
-          ORDER BY h.detail_id, h.cid, h.id DESC
-        ) a
+        FROM (${assignedPairsSql("$1")}) a
         JOIN order_items oi ON oi.id = a.detail_id
-        WHERE a.action_type = 'ASSIGN'
         `,
         [numericId],
       );
@@ -246,14 +257,7 @@ export async function getConsignmentById(req, res) {
               LIMIT 1
             ) cs ON true
             WHERE cm.cid IN (
-              SELECT x.cid
-              FROM (
-                SELECT DISTINCT ON (h.detail_id, h.cid) h.cid, h.action_type
-                FROM container_assignment_history h
-                WHERE h.consignment_id = $1
-                ORDER BY h.detail_id, h.cid, h.id DESC
-              ) x
-              WHERE x.action_type = 'ASSIGN'
+              SELECT x.cid FROM (${assignedPairsSql("$1")}) x
             )
             `,
           [numericId],
@@ -514,12 +518,7 @@ export async function getConsignments(req, res) {
             'subcategory', oi.subcategory,
             'status', COALESCE(cst.status, oi.status)
           )) AS items
-        FROM (
-          SELECT DISTINCT ON (h.detail_id, h.cid) h.detail_id, h.action_type
-          FROM container_assignment_history h
-          WHERE h.consignment_id = cons.id
-          ORDER BY h.detail_id, h.cid, h.id DESC
-        ) a
+        FROM (${assignedPairsSql("cons.id")}) a
         JOIN order_items oi ON oi.id = a.detail_id
         JOIN orders o ON o.id = oi.order_id
         -- item status within THIS consignment only (an item can be split
@@ -554,7 +553,6 @@ export async function getConsignments(req, res) {
            ORDER BY st.sorting_number ASC NULLS LAST
            LIMIT 1
         ) cst ON true
-        WHERE a.action_type = 'ASSIGN'
       ) item_counts ON true
     `;
     let whereClauses = [];

@@ -3,6 +3,7 @@ import logger from "../../lib/logger.js";
 import { updateItemEta } from "../orders/order.controller.js";
 import { updateConsignmentEta } from "../consignments/consignment.controller.js";
 import { ETA_PROTECTED_STATUSES } from "../../services/orders/statusSync.js";
+import { resolvedConsignmentSql } from "../../services/orders/assignedRows.js";
 import {
   runEtaMonitor,
   MAX_GRACE,
@@ -13,6 +14,7 @@ import {
 } from "./etaMonitor.service.js";
 
 const CONSIGNMENT_FINAL = ["Delivered", "Cancelled"];
+const ALLOW_PAST_CONSIGNMENT_ETA = true;
 const DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
 
 const actor = (req) => req.user?.email || req.user?.name || "admin";
@@ -109,26 +111,26 @@ const afterSuccess = (res, fn) => {
   };
 };
 
+const currentAssignmentsSql = (condition = "") => `
+  SELECT cur.detail_id, cur.cid, ${resolvedConsignmentSql("cur")} AS consignment_id
+  FROM (
+    SELECT DISTINCT ON (h.detail_id, h.cid)
+           h.id, h.detail_id, h.cid, h.consignment_id, h.action_type
+    FROM container_assignment_history h
+    ${condition ? `WHERE ${condition}` : ""}
+    ORDER BY h.detail_id, h.cid, h.id DESC
+  ) cur
+  WHERE cur.action_type = 'ASSIGN'`;
+
 const activeItemsSql = (where) => `
   SELECT DISTINCT x.consignment_id, x.detail_id, cs.status AS slot_status, cs.eta AS slot_eta
-  FROM (
-    SELECT DISTINCT ON (h.detail_id, h.cid, h.consignment_id)
-           h.consignment_id, h.detail_id, h.action_type
-    FROM container_assignment_history h
-    WHERE h.consignment_id IS NOT NULL ${where ? `AND ${where}` : ""}
-    ORDER BY h.detail_id, h.cid, h.consignment_id, h.id DESC
-  ) x
+  FROM (${currentAssignmentsSql()}) x
   JOIN order_items oi0 ON oi0.id = x.detail_id
   LEFT JOIN LATERAL (
     SELECT t.status, t.eta
     FROM (
       SELECT DISTINCT ON (s.cid) s.cid, tt.status, tt.eta
-      FROM (
-        SELECT DISTINCT ON (h2.cid, h2.consignment_id) h2.cid, h2.consignment_id, h2.action_type
-        FROM container_assignment_history h2
-        WHERE h2.detail_id = x.detail_id
-        ORDER BY h2.cid, h2.consignment_id, h2.id DESC
-      ) s
+      FROM (${currentAssignmentsSql("h.detail_id = x.detail_id")}) s
       JOIN LATERAL (
         SELECT t2.status, t2.eta::date AS eta
         FROM order_tracking t2
@@ -137,14 +139,14 @@ const activeItemsSql = (where) => `
         ORDER BY (t2.container_id IS NOT NULL) DESC, t2.created_time DESC, t2.id DESC
         LIMIT 1
       ) tt ON true
-      WHERE s.action_type = 'ASSIGN' AND s.consignment_id = x.consignment_id
+      WHERE s.consignment_id = x.consignment_id
       ORDER BY s.cid
     ) t
     LEFT JOIN statuses st ON st.order_status = t.status AND st.status = true
     ORDER BY st.sorting_number ASC NULLS LAST, t.eta ASC NULLS LAST
     LIMIT 1
   ) cs ON true
-  WHERE x.action_type = 'ASSIGN'`;
+  WHERE x.consignment_id IS NOT NULL ${where ? `AND ${where}` : ""}`;
 
 const CONSIGNMENT_BASE_CTE = `
   WITH active AS (${activeItemsSql("")}),
@@ -157,6 +159,7 @@ const CONSIGNMENT_BASE_CTE = `
     JOIN order_items oi ON oi.id = m.order_item_id
     JOIN receivers r ON r.id = oi.receiver_id
     JOIN orders o ON o.id = r.order_id
+    WHERE COALESCE(a.slot_status, oi.status, 'Created') NOT IN (${EXCLUDED_LIST_SQL})
     GROUP BY a.consignment_id
   ),
   base AS (
@@ -371,6 +374,7 @@ export const getMonitorItems = async (req, res) => {
       "r.receiver_name",
     ]);
     conds.push(`m.status_snapshot NOT IN (${EXCLUDED_LIST_SQL})`);
+    conds.push(`COALESCE(oi.status, 'Created') NOT IN (${EXCLUDED_LIST_SQL})`);
     addEtaRange(req, params, conds, "eta_latest(m.order_item_id)");
 
     const baseWhere = `WHERE ${conds.join(" AND ")}`;
@@ -393,14 +397,8 @@ export const getMonitorItems = async (req, res) => {
                 eta_latest(m.order_item_id) AS eta,
                 ${DAYS_LEFT_SQL} AS days_left,
                 (SELECT COALESCE(jsonb_agg(DISTINCT jsonb_build_object('cid', x.cid, 'container_number', cm.container_number)), '[]'::jsonb)
-                   FROM (
-                     SELECT DISTINCT ON (h.cid, h.consignment_id) h.cid, h.action_type
-                       FROM container_assignment_history h
-                      WHERE h.detail_id = m.order_item_id
-                      ORDER BY h.cid, h.consignment_id, h.id DESC
-                   ) x
-                   LEFT JOIN container_master cm ON cm.cid = x.cid
-                  WHERE x.action_type = 'ASSIGN') AS containers
+                   FROM (${currentAssignmentsSql("h.detail_id = m.order_item_id")}) x
+                   LEFT JOIN container_master cm ON cm.cid = x.cid) AS containers
          ${baseFrom}
          ${where}
          ORDER BY MIN(${DAYS_LEFT_SQL}) OVER (PARTITION BY o.id) ASC NULLS LAST,
@@ -477,20 +475,18 @@ export const getMonitorConsignments = async (req, res) => {
     const itemsByConsignment = new Map();
     if (ids.length) {
       const items = await pool.query(
-        `WITH active AS (${activeItemsSql("h.consignment_id = ANY($1::int[])")})
+        `WITH active AS (${activeItemsSql("x.consignment_id = ANY($1::int[])")})
          SELECT a.consignment_id, m.order_item_id, o.rgl_booking_number, o.booking_ref,
                 oi.item_ref, r.receiver_name,
-                COALESCE(a.slot_status, m.status_snapshot) AS status, m.is_delayed,
+                COALESCE(a.slot_status, oi.status, 'Created') AS status, m.is_delayed,
                 COALESCE(a.slot_eta, eta_latest(m.order_item_id)) AS eta,
-                CASE WHEN COALESCE(a.slot_status, m.status_snapshot) IN (${EXCLUDED_LIST_SQL})
-                     THEN NULL
-                     ELSE (COALESCE(a.slot_eta, eta_latest(m.order_item_id)::date) - CURRENT_DATE)
-                END AS days_left
+                (COALESCE(a.slot_eta, eta_latest(m.order_item_id)::date) - CURRENT_DATE) AS days_left
          FROM active a
          JOIN eta_monitor m ON m.order_item_id = a.detail_id
          JOIN order_items oi ON oi.id = m.order_item_id
          JOIN receivers r ON r.id = oi.receiver_id
          JOIN orders o ON o.id = r.order_id
+         WHERE COALESCE(a.slot_status, oi.status, 'Created') NOT IN (${EXCLUDED_LIST_SQL})
          ORDER BY o.rgl_booking_number, oi.item_ref`,
         [ids],
       );
@@ -565,9 +561,16 @@ export const updateConsignmentEtaFromMonitor = async (req, res) => {
         message: `This consignment is ${rows[0].status}.`,
       });
     }
+    const updateItems = req.body?.update_items === true;
+    req.etaOptions = {
+      updateItems,
+      updateContainers: req.body?.update_containers === true,
+      allowPast: ALLOW_PAST_CONSIGNMENT_ETA,
+    };
     afterSuccess(res, async () => {
+      if (!updateItems) return;
       await pool.query(
-        `WITH active AS (${activeItemsSql("h.consignment_id = $1")})
+        `WITH active AS (${activeItemsSql("x.consignment_id = $1")})
          UPDATE eta_monitor
             SET grace_used = LEAST(grace_used + 1, $2::int), last_grace_at = now()
           WHERE order_item_id IN (
@@ -596,14 +599,8 @@ export const getMonitorLog = async (req, res) => {
       JOIN orders o ON o.id = r.order_id
       LEFT JOIN LATERAL (
         SELECT string_agg(DISTINCT c.consignment_number, ', ') AS consignment_number
-        FROM (
-          SELECT DISTINCT ON (h.cid, h.consignment_id) h.consignment_id, h.action_type
-          FROM container_assignment_history h
-          WHERE h.detail_id = l.order_item_id AND h.consignment_id IS NOT NULL
-          ORDER BY h.cid, h.consignment_id, h.id DESC
-        ) x
+        FROM (${currentAssignmentsSql("h.detail_id = l.order_item_id")}) x
         JOIN consignments c ON c.id = x.consignment_id
-        WHERE x.action_type = 'ASSIGN'
       ) cn ON true ${where}`;
 
     const [rows, count] = await Promise.all([

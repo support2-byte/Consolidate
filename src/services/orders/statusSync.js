@@ -65,16 +65,23 @@ async function getEtaWindow(db, currentEta) {
   return r.rows[0];
 }
 
-export async function assertEtaInWindow(db, currentEta, nextEta) {
+export async function assertEtaInWindow(
+  db,
+  currentEta,
+  nextEta,
+  { allowPast = false } = {},
+) {
   if (!/^\d{4}-\d{2}-\d{2}$/.test(String(nextEta ?? ""))) {
     throw httpError(400, "ETA_INVALID", "ETA must be in YYYY-MM-DD format.");
   }
   const { min, max } = await getEtaWindow(db, currentEta);
-  if (nextEta < min || nextEta > max) {
+  if ((!allowPast && nextEta < min) || nextEta > max) {
     throw httpError(
       400,
       "ETA_OUT_OF_RANGE",
-      `ETA must be between ${min} and ${max}. It can only move forward, up to ${ETA_MAX_DAYS} days.`,
+      allowPast
+        ? `ETA cannot be later than ${max}.`
+        : `ETA must be between ${min} and ${max}. It can only move forward, up to ${ETA_MAX_DAYS} days.`,
     );
   }
   return { min, max };
@@ -114,16 +121,25 @@ export async function getStatusRow(db, level, value) {
 export async function getAssignedItems(db, level, value) {
   const col = ASSIGN_COLUMN[level];
   if (!col || value == null) return [];
+  const scope =
+    level === "consignment"
+      ? `h.detail_id IN (SELECT detail_id FROM container_assignment_history WHERE ${col} = $1)`
+      : `h.${col} = $1`;
+  const match = level === "consignment" ? `AND a.consignment_id = $1` : "";
   const r = await db.query(
-    `SELECT la.id, la.detail_id, la.cid, la.consignment_id, la.status
+    `SELECT a.id, a.detail_id, a.cid, a.consignment_id, a.status
        FROM (
-         SELECT DISTINCT ON (detail_id, cid, consignment_id)
-                id, detail_id, cid, consignment_id, status, action_type
-           FROM container_assignment_history
-          WHERE ${col} = $1
-          ORDER BY detail_id, cid, consignment_id, id DESC
-       ) la
-      WHERE la.action_type = 'ASSIGN'`,
+         SELECT la.id, la.detail_id, la.cid, la.status, la.action_type,
+                ${resolvedConsignmentSql("la")} AS consignment_id
+           FROM (
+             SELECT DISTINCT ON (h.detail_id, h.cid)
+                    h.id, h.detail_id, h.cid, h.consignment_id, h.status, h.action_type
+               FROM container_assignment_history h
+              WHERE ${scope}
+              ORDER BY h.detail_id, h.cid, h.id DESC
+           ) la
+       ) a
+      WHERE a.action_type = 'ASSIGN' ${match}`,
     [value],
   );
   return r.rows;
@@ -192,7 +208,7 @@ async function syncParents(client, rows, receiverEta) {
   }
 }
 
-async function syncParentEta(client, rows, eta) {
+async function syncParentEta(client, rows, eta, allowEarlier = false) {
   const receiverIds = [
     ...new Set(rows.map((r) => r.receiver_id).filter(Boolean)),
   ];
@@ -203,8 +219,8 @@ async function syncParentEta(client, rows, eta) {
       `UPDATE receivers
           SET eta = $2::timestamp, updated_at = CURRENT_TIMESTAMP
         WHERE id = ANY($1::int[])
-          AND (eta IS NULL OR eta < $2::timestamp)`,
-      [receiverIds, eta],
+          AND (eta IS NULL OR eta < $2::timestamp OR $3::boolean)`,
+      [receiverIds, eta, allowEarlier],
     );
   }
   if (orderIds.length) {
@@ -715,7 +731,7 @@ export async function applyConsignmentStatus(
 
 async function applyItemEta(
   client,
-  { itemIds, cids = null, eta, skipStatuses = [] },
+  { itemIds, cids = null, eta, skipStatuses = [], allowEarlier = false },
 ) {
   const ids = [...new Set((itemIds || []).filter(Boolean))];
   if (!ids.length || !eta) return [];
@@ -754,8 +770,9 @@ async function applyItemEta(
        FROM latest l
        JOIN order_tracking t ON t.id = l.id
       WHERE l.container_id IS NULL
-        AND (t.eta IS NULL OR t.eta::date < $4::date)`,
-    [ids, cidList, skipList, eta],
+        AND (t.eta IS NULL OR t.eta::date < $4::date
+             OR ($5::boolean AND t.eta::date <> $4::date))`,
+    [ids, cidList, skipList, eta, allowEarlier],
   );
 
   await client.query(
@@ -764,8 +781,9 @@ async function applyItemEta(
         SET eta = $4::date
        FROM latest l
       WHERE ot.id = l.id AND l.container_id IS NOT NULL
-        AND (ot.eta IS NULL OR ot.eta::date < $4::date)`,
-    [ids, cidList, skipList, eta],
+        AND (ot.eta IS NULL OR ot.eta::date < $4::date
+             OR ($5::boolean AND ot.eta::date <> $4::date))`,
+    [ids, cidList, skipList, eta, allowEarlier],
   );
 
   await client.query(
@@ -782,8 +800,9 @@ async function applyItemEta(
        ) x
       WHERE ot.id = x.tid
         AND ot.order_id = x.order_id
-        AND (ot.eta IS NULL OR ot.eta::date < $4::date)`,
-    [ids, cidList, skipList, eta],
+        AND (ot.eta IS NULL OR ot.eta::date < $4::date
+             OR ($5::boolean AND ot.eta::date <> $4::date))`,
+    [ids, cidList, skipList, eta, allowEarlier],
   );
 
   const items = skipList.length
@@ -798,7 +817,7 @@ async function applyItemEta(
         `SELECT id, order_id, receiver_id FROM order_items WHERE id = ANY($1::int[])`,
         [ids],
       );
-  await syncParentEta(client, items.rows, eta);
+  await syncParentEta(client, items.rows, eta, allowEarlier);
   return items.rows;
 }
 
@@ -826,7 +845,14 @@ export async function applyContainerEta(client, { cid, eta }) {
 
 export async function applyConsignmentEta(
   client,
-  { consignmentId, eta, skipGuards = false },
+  {
+    consignmentId,
+    eta,
+    skipGuards = false,
+    allowPast = false,
+    updateItems = true,
+    updateContainers = true,
+  },
 ) {
   const cur = await client.query(
     `SELECT status::text AS status, eta::date::text AS eta
@@ -845,7 +871,7 @@ export async function applyConsignmentEta(
         `This consignment is ${status}, so its ETA can no longer be changed.`,
       );
     }
-    await assertEtaInWindow(client, currentEta, eta);
+    await assertEtaInWindow(client, currentEta, eta, { allowPast });
 
     await client.query(
       `UPDATE consignments SET eta = $1::date, updated_at = NOW() WHERE id = $2`,
@@ -867,25 +893,29 @@ export async function applyConsignmentEta(
       .map((slot) => slot.detail_id),
   ).size;
 
-  if (cids.length) {
+  if (updateContainers && cids.length) {
     await client.query(
       `UPDATE container_master SET eta = $2::date
-        WHERE cid = ANY($1::int[]) AND (eta IS NULL OR eta::date < $2::date)`,
-      [cids, eta],
+        WHERE cid = ANY($1::int[])
+          AND (eta IS NULL OR eta::date < $2::date OR $3::boolean)`,
+      [cids, eta, allowPast],
     );
   }
-  if (openItemIds.length) {
+  if (updateItems && openItemIds.length) {
     await applyItemEta(client, {
       itemIds: openItemIds,
       cids: [...new Set(assigned.map((a) => a.cid).filter(Boolean))],
       eta,
       skipStatuses: ETA_PROTECTED_STATUSES,
+      allowEarlier: allowPast,
     });
   }
   return {
     eta,
-    affectedContainers: cids.length,
-    affectedItems: openItemIds.length,
-    skippedItems,
+    affectedContainers: updateContainers ? cids.length : 0,
+    affectedItems: updateItems ? openItemIds.length : 0,
+    skippedItems: updateItems ? skippedItems : 0,
+    updatedItems: updateItems,
+    updatedContainers: updateContainers,
   };
 }

@@ -805,7 +805,7 @@ export async function getOrdersConsignments(req, res) {
     const safePage = Math.max(1, parseInt(req.query.page || "1", 10));
     const safeLimit = Math.max(
       1,
-      Math.min(100, parseInt(req.query.limit || "10", 10)),
+      Math.min(1000, parseInt(req.query.limit || "10", 10)),
     );
     const safeOffset = (safePage - 1) * safeLimit;
 
