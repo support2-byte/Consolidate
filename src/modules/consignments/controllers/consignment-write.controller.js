@@ -20,6 +20,7 @@ import {
 } from "./consignment.shared.js";
 import { getStatusColor } from "./consignment-read.controller.js";
 import { resolveVesselId } from "../../../services/consignments/resolveVesselId.js";
+import { unassignConsignmentItems } from "../../../services/consignments/unassignConsignmentItems.js";
 
 function isValidDate(dateString) {
   if (!dateString) return false;
@@ -539,8 +540,8 @@ export async function updateConsignment(req, res) {
       assignments_count: Array.isArray(data.assignments)
         ? data.assignments.length
         : 0,
-      cleared_item_ids_count: Array.isArray(data.cleared_item_ids)
-        ? data.cleared_item_ids.length
+      removed_assignments_count: Array.isArray(data.removed_assignments)
+        ? data.removed_assignments.length
         : 0,
       status: data.status,
     });
@@ -816,104 +817,39 @@ export async function updateConsignment(req, res) {
         },
       );
 
-      if (Array.isArray(data.assignments)) {
-        const byOrderItem = data.assignments.reduce((acc, a) => {
-          if (!a.shippingDetailId) return acc;
-          (acc[a.shippingDetailId] ||= []).push(a);
-          return acc;
-        }, {});
+      const rankResult = await client.query(
+        `SELECT consignment_status, sorting_number FROM statuses
+          WHERE status = true AND consignment_status = ANY($1::text[])`,
+        [[currentStatus, LOCK_FROM_STATUS]],
+      );
+      const rankOf = (name) =>
+        rankResult.rows.find((r) => r.consignment_status === name)
+          ?.sorting_number;
+      const currentRank = rankOf(currentStatus);
+      const lockRank = rankOf(LOCK_FROM_STATUS);
+      const resetStatus =
+        currentRank != null &&
+        lockRank != null &&
+        Number(currentRank) < Number(lockRank);
 
-        const orderItemIds = Object.keys(byOrderItem);
-        logger.info(`[updateConsignment] Applying assignments to order_items`, {
-          consignment_id: id,
-          order_item_ids: orderItemIds,
-          total_assignment_rows: data.assignments.length,
-        });
+      const removedCount = await unassignConsignmentItems(client, {
+        consignmentId: Number(id),
+        removedPairs: data.removed_assignments,
+        releasedCids: (Array.isArray(data.removed_containers)
+          ? data.removed_containers
+          : []
+        )
+          .map(Number)
+          .filter((cid) => cid > 0 && !newContainerIds.has(cid)),
+        createdBy: req.user?.email || "system",
+        resetStatus,
+      });
 
-        for (const [orderItemId, itemAssignments] of Object.entries(
-          byOrderItem,
-        )) {
-          const newContainerDetails = itemAssignments.map((a) => ({
-            container: { cid: a.containerCid, container_number: a.containerNo },
-            assign_weight: a.assignedWeight,
-            assign_total_box: a.assignedBoxes,
-          }));
-
-          const itemUpdateResult = await client.query(
-            `UPDATE order_items SET container_details = $1 WHERE id = $2 RETURNING id`,
-            [JSON.stringify(newContainerDetails), orderItemId],
-          );
-
-          if (itemUpdateResult.rowCount === 0) {
-            logger.warn(
-              `[updateConsignment] order_items update matched 0 rows`,
-              {
-                consignment_id: id,
-                orderItemId,
-              },
-            );
-          } else {
-            logger.debug(
-              `[updateConsignment] order_items.container_details updated`,
-              {
-                consignment_id: id,
-                orderItemId,
-                containers_assigned: newContainerDetails.length,
-              },
-            );
-          }
-        }
-      } else {
-        logger.info(`[updateConsignment] No assignments array provided`, {
-          consignment_id: id,
-        });
-      }
-
-      if (
-        Array.isArray(data.cleared_item_ids) &&
-        data.cleared_item_ids.length > 0
-      ) {
-        const stillAssigned = new Set(
-          (Array.isArray(data.assignments) ? data.assignments : [])
-            .map((a) => parseInt(a.shippingDetailId, 10))
-            .filter((n) => !isNaN(n)),
-        );
-        const clearedIds = data.cleared_item_ids
-          .map((cid) => parseInt(cid, 10))
-          .filter((cid) => !isNaN(cid) && !stillAssigned.has(cid));
-
-        if (clearedIds.length > 0) {
-          const clearResult = await client.query(
-            `UPDATE order_items SET container_details = '[]'::jsonb WHERE id = ANY($1::int[]) RETURNING id`,
-            [clearedIds],
-          );
-
-          logger.info(
-            `[updateConsignment] Cleared container_details for removed shipment lines`,
-            {
-              consignment_id: id,
-              requested_ids: clearedIds,
-              rows_cleared: clearResult.rowCount,
-              cleared_ids: clearResult.rows.map((r) => r.id),
-            },
-          );
-
-          if (clearResult.rowCount !== clearedIds.length) {
-            logger.warn(
-              `[updateConsignment] Mismatch clearing order_items — some IDs not found`,
-              {
-                consignment_id: id,
-                requested: clearedIds.length,
-                cleared: clearResult.rowCount,
-              },
-            );
-          }
-        }
-      } else {
-        logger.info(`[updateConsignment] No cleared_item_ids provided`, {
-          consignment_id: id,
-        });
-      }
+      logger.info(`[updateConsignment] Assignments removed`, {
+        consignment_id: id,
+        removed_count: removedCount,
+        reset_status: resetStatus,
+      });
 
       if (etaChanged) {
         await applyConsignmentEta(client, {
