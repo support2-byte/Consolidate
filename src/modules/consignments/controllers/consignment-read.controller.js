@@ -445,6 +445,7 @@ export async function getConsignments(req, res) {
       consignment_id = "",
       container_number = "",
       status = "",
+      remarks = "",
       vessel_id = "",
       voyage = "",
       date_field = "created_at",
@@ -581,6 +582,18 @@ export async function getConsignments(req, res) {
       queryParams.push(status.trim());
     }
 
+    if (String(remarks).trim()) {
+      whereClauses.push(
+        `(cons.remarks ILIKE '%sno%' OR cons.remarks ILIKE '%sr no%')`,
+      );
+      whereClauses.push(`cons.remarks ILIKE $${queryParams.length + 1}`);
+      queryParams.push(
+        `%${String(remarks)
+          .trim()
+          .replace(/[\\%_]/g, "\\$&")}%`,
+      );
+    }
+
     if (String(vessel_id).trim()) {
       whereClauses.push(`cons.vessel::text = $${queryParams.length + 1}`);
       queryParams.push(String(vessel_id).trim());
@@ -644,7 +657,15 @@ export async function getConsignments(req, res) {
       voyages = voyageRes.rows.map((r) => r.voyage);
     }
 
-    res.json({ data, total, voyages });
+    const remarkRes = await pool.query(
+      `SELECT DISTINCT btrim(remarks) AS remarks
+       FROM consignments
+       WHERE (remarks ILIKE '%sno%' OR remarks ILIKE '%sr no%')
+       ORDER BY remarks`,
+    );
+    const remark_options = remarkRes.rows.map((r) => r.remarks);
+
+    res.json({ data, total, voyages, remark_options });
   } catch (err) {
     console.error("Error fetching consignments:", err);
     res.status(500).json({ error: "Failed to fetch consignments" });
